@@ -11,7 +11,6 @@ import { DESKTOP_EXPORT_FRAMEWORK_VERSION } from "../../../src/domain/desktop/ap
 
 const checkSchema = z.object({ name: z.string(), ok: z.boolean() }).loose();
 
-/** A host whose Docker refuses this user and whose Claude Code registration records one build setting. */
 const buildHost = async (launcher = "/opt/rea/scripts/rea.mjs") => {
   const root = await createTestTempDirectory("rea-desktop-build-cli-");
   const bin = join(root, "bin");
@@ -51,7 +50,6 @@ const buildHost = async (launcher = "/opt/rea/scripts/rea.mjs") => {
 
 cliTest.skipIf(!["darwin", "linux"].includes(process.platform))(
   "doctor checks the selected client's runner even when it is not on PATH",
-  { timeout: 60_000 },
   async ({ cli }) => {
     const { environment, home } = await buildHost();
     const bin = join(home, "..", "bin");
@@ -92,7 +90,6 @@ cliTest.skipIf(!["darwin", "linux"].includes(process.platform))(
         "--json",
       ],
       environment,
-      timeoutMs: 45_000,
     });
     const report = z
       .object({ scope_checks: z.array(checkSchema) })
@@ -116,7 +113,6 @@ cliTest.skipIf(!["darwin", "linux"].includes(process.platform))(
 
 cliTest.skipIf(!["darwin", "linux"].includes(process.platform))(
   "doctor accepts client paths matching resolved build defaults",
-  { timeout: 60_000 },
   async ({ cli }) => {
     const { environment, home } = await buildHost();
     const bin = join(home, "..", "bin");
@@ -154,7 +150,6 @@ cliTest.skipIf(!["darwin", "linux"].includes(process.platform))(
         "--json",
       ],
       environment,
-      timeoutMs: 45_000,
     });
     const report = z
       .object({ scope_checks: z.array(checkSchema) })
@@ -169,7 +164,6 @@ cliTest.skipIf(!["darwin", "linux"].includes(process.platform))(
 
 cliTest.skipIf(!["darwin", "linux"].includes(process.platform))(
   "doctor checks a desktop build host and names settings without their values",
-  { timeout: 60_000 },
   async ({ cli }) => {
     const { environment } = await buildHost();
 
@@ -186,7 +180,6 @@ cliTest.skipIf(!["darwin", "linux"].includes(process.platform))(
         ...environment,
         REA_DOCKER_COMMAND: join(environment.HOME, "..", "bin", "docker"),
       },
-      timeoutMs: 45_000,
     });
 
     expect(result.exitCode, result.stderr).toBe(1);
@@ -231,7 +224,6 @@ cliTest.skipIf(!["darwin", "linux"].includes(process.platform))(
 
 cliTest.skipIf(!["darwin", "linux"].includes(process.platform))(
   "setup plans the runtime archive and the build settings for a client",
-  { timeout: 60_000 },
   async ({ cli }) => {
     const { environment } = await buildHost(resolve("scripts/rea.mjs"));
 
@@ -246,7 +238,6 @@ cliTest.skipIf(!["darwin", "linux"].includes(process.platform))(
         "--json",
       ],
       environment,
-      timeoutMs: 45_000,
     });
 
     const plan = z

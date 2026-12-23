@@ -1,4 +1,5 @@
 import * as t from "@babel/types";
+import { knownCoverage } from "../coverageAccumulator.js";
 
 import type {
   JavaScriptSemanticCallable,
@@ -17,7 +18,7 @@ import {
   readExactJavaScriptLiteral,
   semanticStaticPropertyName,
   staticJavaScriptTruthiness,
-  staticObjectProperty,
+  staticObjectCopyPropertyReader,
   unwrapJavaScriptExpression,
 } from "./javascriptAstValues.js";
 import {
@@ -40,6 +41,8 @@ import {
   assignedSemanticResultBindings,
   scalarAssignedResultBinding,
   semanticProjectedBindingFacts,
+  createDataEffectTraversalContext,
+  traverseDataEffects,
 } from "./javascriptSemanticDataEffectHelpers.js";
 
 const CHILD_PROCESS_METHODS = ["spawn", "exec", "execFile", "fork"] as const;
@@ -50,7 +53,15 @@ interface ChildProcessAnalysis {
   readonly childProcessInteractions: readonly JavaScriptSemanticChildProcessInteraction[];
 }
 
-type ChildSpawnContext = JavaScriptExpressionShapeResolver;
+interface ChildSpawnArguments {
+  readonly options: t.Node | undefined;
+  readonly argvCount: number | null;
+  readonly readOption: ReturnType<typeof staticObjectCopyPropertyReader>;
+}
+
+type ChildSpawnContext = JavaScriptExpressionShapeResolver & {
+  readonly arguments: WeakMap<SpawnCandidate, ChildSpawnArguments>;
+};
 
 interface SpawnCandidate {
   readonly builtinAuthority?: "candidate";
@@ -67,19 +78,24 @@ interface ChildInteractionContext {
   readonly spawnsByBinding: ReadonlyMap<string, readonly SpawnCandidate[]>;
 }
 
-/** Recover explicit asynchronous node:child_process ownership candidates. */
 export const collectJavaScriptSemanticChildProcesses = (
   program: t.Program,
   state: JavaScriptSemanticAnalysisState,
   callables: readonly JavaScriptSemanticCallable[],
 ): ChildProcessAnalysis => {
-  const context = createSemanticExpressionShapeResolver(state);
+  const context: ChildSpawnContext = {
+    ...createSemanticExpressionShapeResolver(state),
+    arguments: new WeakMap(),
+  };
   const candidates = collectSpawns(program, state, callables).filter(
     (candidate) =>
+      !rejectsCommand(candidate, context) &&
       !forkRejectsStdioArray(candidate, context) &&
       !rejectsStdioLiteral(candidate, context) &&
       !rejectsProcessOptionLiteral(candidate, context) &&
-      !rejectsOptionsShape(candidate, context, state),
+      !rejectsValidatedOption(candidate, context, state) &&
+      !rejectsOptionsShape(candidate, context, state) &&
+      !rejectsCallback(candidate, context),
   );
   const childProcessSpawns = candidates.map((candidate) =>
     immutableSpawn(candidate, context, state),
@@ -101,45 +117,31 @@ const collectSpawns = (
   callables: readonly JavaScriptSemanticCallable[],
 ): SpawnCandidate[] => {
   const output: SpawnCandidate[] = [];
-  const admittedCallables = new Set(
-    callables.map(({ callableId }) => callableId),
-  );
-  const callableStack = createSemanticCallableIdStack(admittedCallables);
-  const ancestors: t.Node[] = [];
-  traverseJavaScriptValueAst(program, state.erasedSyntaxNodes, {
-    enter: (node, parent) => {
-      callableStack.enter(node, parent);
-      if (t.isCallExpression(node) || t.isOptionalCallExpression(node)) {
-        const identity = childProcessMethod(node.callee, state);
-        if (identity !== null) {
-          const { method, builtinAuthority } = identity;
-          const projectedResultBindings = assignedSemanticResultBindings(
-            node,
-            ancestors,
-            state,
-          );
-          output.push({
-            node,
-            method,
-            ...(builtinAuthority === undefined ? {} : { builtinAuthority }),
-            ownerCallableId: callableStack.callables.at(-1) ?? null,
-            resultBindingId: scalarAssignedResultBinding(
-              projectedResultBindings,
+  const context = createDataEffectTraversalContext(state, callables);
+  traverseDataEffects(program, context, (node) => {
+    if (t.isCallExpression(node) || t.isOptionalCallExpression(node)) {
+      const identity = childProcessMethod(node.callee, state);
+      if (identity !== null) {
+        const { method, builtinAuthority } = identity;
+        const projectedResultBindings = assignedSemanticResultBindings(
+          node,
+          context.ancestors,
+          state,
+        );
+        output.push({
+          node,
+          method,
+          ...(builtinAuthority === undefined ? {} : { builtinAuthority }),
+          ownerCallableId: context.callableStack.at(-1) ?? null,
+          resultBindingId: scalarAssignedResultBinding(projectedResultBindings),
+          projectedResultBindings: semanticProjectedBindingFacts(
+            projectedResultBindings.filter(
+              ({ projectionPath }) => projectionPath.length > 0,
             ),
-            projectedResultBindings: semanticProjectedBindingFacts(
-              projectedResultBindings.filter(
-                ({ projectionPath }) => projectionPath.length > 0,
-              ),
-            ),
-          });
-        }
+          ),
+        });
       }
-      ancestors.push(node);
-    },
-    exit: (node) => {
-      ancestors.pop();
-      callableStack.exit(node);
-    },
+    }
   });
   return output;
 };
@@ -149,7 +151,7 @@ const immutableSpawn = (
   context: ChildSpawnContext,
   state: JavaScriptSemanticAnalysisState,
 ): JavaScriptSemanticChildProcessSpawn => {
-  const { options, argvCount } = spawnArguments(candidate, context);
+  const args = spawnArguments(candidate, context);
   const command = dataEffectLiteralString(candidate.node.arguments[0]);
   return {
     ...(candidate.builtinAuthority === undefined
@@ -162,10 +164,13 @@ const immutableSpawn = (
     resultBindingId: candidate.resultBindingId,
     projectedResultBindings: candidate.projectedResultBindings,
     command,
-    argvCount,
-    environmentSupplied: environmentSupplied(options, context, state),
-    stdioMode: stdioMode(options, candidate.method, context),
-    resolution: command === null ? "partial" : "complete",
+    argvCount: args.argvCount,
+    environmentSupplied: environmentSupplied(args.readOption, context, state),
+    stdioMode: stdioMode(args, candidate.method, context),
+    resolution: knownCoverage(
+      command !== null,
+      "dynamic child-process command",
+    ),
   };
 };
 
@@ -257,29 +262,67 @@ const childInteraction = (
       kind === "signal" ? killSignalName(node.arguments, state) : null,
     listenerLocation:
       kind === "listener" && t.isNode(listener) ? range(listener) : null,
-    resolution:
+    resolution: knownCoverage(
       complete &&
-      linked.every((candidate) => candidate.builtinAuthority !== "candidate")
-        ? "complete"
-        : "partial",
+        linked.every((candidate) => candidate.builtinAuthority !== "candidate"),
+      "incomplete or candidate child-process link",
+    ),
   };
 };
 
-// Only an omitted argument or the unshadowed global undefined selects the
-// SIGTERM default; an unresolved argument leaves the signal unknown.
 const killSignalName = (
   args: t.CallExpression["arguments"],
   state: JavaScriptSemanticAnalysisState,
 ): string | null => {
-  const [signal] = args;
-  if (signal === undefined) return "SIGTERM";
-  const expression = unwrapJavaScriptExpression(signal).node;
+  const signal = firstRuntimeArgument(args);
+  if (signal === "unknown") return null;
+  if (signal === "none" || signal === "undefined") return "SIGTERM";
+  const expression = immutableAliasValue(signal, state);
   if (
     t.isUnaryExpression(expression, { operator: "void" }) ||
     isUnshadowedGlobal(expression, state, "undefined")
   )
     return "SIGTERM";
-  return dataEffectLiteralString(signal);
+  return t.isExpression(expression)
+    ? dataEffectLiteralString(expression)
+    : null;
+};
+
+const firstRuntimeArgument = (
+  args: readonly (t.Node | null)[],
+): t.Expression | "none" | "undefined" | "unknown" => {
+  for (const arg of args) {
+    if (arg === null) return "undefined";
+    if (!t.isSpreadElement(arg)) return t.isExpression(arg) ? arg : "unknown";
+    const spread = unwrapJavaScriptExpression(arg.argument).node;
+    if (!t.isArrayExpression(spread)) return "unknown";
+    const element = firstRuntimeArgument(spread.elements);
+    if (element !== "none") return element;
+  }
+  return "none";
+};
+
+const immutableAliasValue = (
+  node: t.Expression,
+  state: JavaScriptSemanticAnalysisState,
+): t.Node => {
+  const seen = new Set<string>();
+  let expression: t.Node = unwrapJavaScriptExpression(node).node;
+  while (t.isIdentifier(expression)) {
+    const binding = resolveSemanticBindingState(
+      state,
+      expression,
+      expression.name,
+    );
+    if (binding === undefined || binding.mutable || seen.has(binding.bindingId))
+      return expression;
+    seen.add(binding.bindingId);
+    const initializer = semanticStableInitializer(binding, state);
+    if (initializer === undefined || initializer.projection.length > 0)
+      return expression;
+    expression = unwrapJavaScriptExpression(initializer.node).node;
+  }
+  return expression;
 };
 
 const classifyInteraction = (
@@ -354,7 +397,6 @@ const resolveChildCandidates = (
       continue;
     }
     visited.add(current);
-    // Spawn-result assignment already admits await as an identity wrapper.
     if (t.isAwaitExpression(current)) {
       pending.push(current.argument);
       continue;
@@ -373,17 +415,12 @@ const resolveChildCandidates = (
     }
     for (const candidate of spawnsByBinding.get(binding.bindingId) ?? [])
       fallback.add(candidate);
-    // An alias captures its source at its initializer read, not at the later
-    // interaction. The shared selector retains all sources across uncertain
-    // control flow, loops and writes in other activations.
     const snapshot = semanticBindingAtRead(binding, current, state);
     const selected = snapshot.binding;
     const initializers = [
       ...selected.initializers,
       ...selected.referenceInitializers,
     ];
-    // Defaults and other reference sources do not exclude a caller-supplied
-    // value, even when they are the binding's only retained source.
     if (initializers.length !== 1 || selected.referenceInitializers.length > 0)
       complete = false;
     const stable = semanticStableInitializer(binding, state);
@@ -394,9 +431,6 @@ const resolveChildCandidates = (
         complete = false;
         continue;
       }
-      // A lone assignment can still be later or belong to another activation.
-      // Only initialized lexical declarations exclude an earlier undefined value
-      // without a same-body ordering proof.
       if (
         !(stable === initializer && !binding.declarationKinds.has("var")) &&
         snapshot.status !== "ordered"
@@ -405,8 +439,6 @@ const resolveChildCandidates = (
       pending.push(initializer.node);
     }
   }
-  // Preserve historical candidates with explicit uncertainty when the selected
-  // value cannot be established; a binding inventory alone never proves identity.
   if (!complete) for (const candidate of fallback) candidates.add(candidate);
   return {
     candidates: [...candidates],
@@ -416,43 +448,40 @@ const resolveChildCandidates = (
 const spawnArguments = (
   candidate: SpawnCandidate,
   context: ChildSpawnContext,
-): {
-  readonly options: t.Node | undefined;
-  readonly argvCount: number | null;
-} => {
+): ChildSpawnArguments => {
+  const cached = context.arguments.get(candidate);
+  if (cached !== undefined) return cached;
   const args = candidate.node.arguments;
-  if (t.isSpreadElement(args[0])) return { options: args[0], argvCount: null };
   const second = args[1] && unwrapJavaScriptExpression(args[1]).node;
   const argv =
     candidate.method !== "exec" && t.isArrayExpression(second)
       ? second
       : undefined;
-  // exec(command[, options][, callback]) has no argv slot.
-  const options =
-    candidate.method === "exec"
+  const options = t.isSpreadElement(args[0])
+    ? args[0]
+    : candidate.method === "exec"
       ? second
       : optionsAfterOptionalArgv(args, context);
-  return {
+  const result: ChildSpawnArguments = {
     options,
     argvCount:
+      !t.isSpreadElement(args[0]) &&
       argv !== undefined &&
       !argv.elements.some((element) => t.isSpreadElement(element))
         ? argv.elements.length
         : null,
+    readOption: staticObjectCopyPropertyReader(options, context.isNullish),
   };
+  context.arguments.set(candidate, result);
+  return result;
 };
 
-/**
- * Node replaces a falsy `options.env` with a copy of the parent environment, so
- * a nullish, empty-string, zero or `false` value passes the whole environment
- * through instead of supplying one.
- */
 const environmentSupplied = (
-  options: t.Node | undefined,
+  readOption: ChildSpawnArguments["readOption"],
   context: ChildSpawnContext,
   state: JavaScriptSemanticAnalysisState,
 ): boolean => {
-  const lookup = staticObjectProperty(options, "env", context.isNullish);
+  const lookup = readOption("env");
   if (lookup.status !== "explicit") return false;
   const value = unwrapJavaScriptExpression(lookup.value).node;
   if (context.isNullish(value)) return false;
@@ -464,13 +493,6 @@ const environmentSupplied = (
   return staticJavaScriptTruthiness(value) !== false;
 };
 
-/**
- * The `stdio` string values Node accepts for `spawn`, `execFile` and `fork`.
- *
- * Measured on Node 24.22.1: `"pipe"`, `"overlapped"`, `"inherit"` and `"ignore"` start a
- * child; `"ipc"`, `"PIPE"`, `"pipe "`, `"pipeline"`, `"stream"` and `"stdio"` all throw
- * `ERR_INVALID_ARG_VALUE` before anything is created. The set is exact and case-sensitive.
- */
 const STREAM_STDIO_MODES = new Set([
   "pipe",
   "overlapped",
@@ -478,20 +500,6 @@ const STREAM_STDIO_MODES = new Set([
   "ignore",
 ] as const);
 
-/**
- * Whether an exact string `stdio` makes the call throw before a child exists.
- *
- * `spawn` passes the string to `getValidStdio`, so every value outside
- * `STREAM_STDIO_MODES` throws. `fork` sends the string through `stdioStringToArray`, which
- * refuses `""` on its own — it does not split the string and it never appends `"ipc"`, so
- * the rejection is that one explicit check rather than an IPC-count rule. Measured on Node
- * 24.22.1: `spawn(..., {stdio: ""})` starts a child while `fork(..., {stdio: ""})` throws
- * `ERR_INVALID_ARG_VALUE`.
- *
- * `exec` and `execFile` are excluded by the caller: async `execFile` does not forward
- * `stdio` to its underlying `spawn` at all, so `execFile(..., {stdio: "bad"})` returns a
- * real child, which `stdioMode` already records as `"default"`.
- */
 const rejectsStdioString = (
   value: string,
   method: JavaScriptSemanticChildProcessSpawn["method"],
@@ -501,76 +509,49 @@ const rejectsStdioString = (
     : method === "fork" || value !== "";
 
 const stdioMode = (
-  options: t.Node | undefined,
+  { options, readOption }: ChildSpawnArguments,
   method: JavaScriptSemanticChildProcessSpawn["method"],
   context: ChildSpawnContext,
 ): string => {
-  // Async exec/execFile do not forward options.stdio to their underlying spawn.
   if (method === "exec" || method === "execFile") return "default";
   if (options === undefined) return "default";
   const expression = unwrapJavaScriptExpression(options).node;
   if (context.isNullish(expression)) return "default";
-  const lookup = staticObjectProperty(expression, "stdio", context.isNullish);
+  const lookup = readOption("stdio");
   if (lookup.status === "missing")
-    return unsetStdioMode(expression, method, context);
+    return unsetStdioMode(readOption, method, context);
   if (lookup.status !== "explicit") return "dynamic";
   const value = unwrapJavaScriptExpression(lookup.value).node;
   if (context.isNullish(value))
-    return unsetStdioMode(expression, method, context);
+    return unsetStdioMode(readOption, method, context);
   if (t.isStringLiteral(value)) return value.value;
   if (t.isArrayExpression(value)) return "array";
-  // fork ignores any other known stdio value and falls back to `silent`.
   if (method === "fork" && staticJavaScriptTruthiness(value) !== undefined)
-    return unsetStdioMode(expression, method, context);
+    return unsetStdioMode(readOption, method, context);
   return "dynamic";
 };
 
-/**
- * Whether a `stdio` member is a string Node refuses at the call site.
- *
- * The value is read through the shared literal owner rather than the AST kind, because a
- * no-substitution template literal is the same string to Node: measured on Node 24.22.1,
- * `{stdio: \`ipc\`}` throws `ERR_INVALID_ARG_VALUE` while `{stdio: \`pipe\`}` starts a
- * child. A non-string value is left to `stdioMode`, which already reports it as
- * `"dynamic"`, so this filter only speaks about strings.
- */
 const rejectsStdioLiteral = (
   candidate: SpawnCandidate,
   context: ChildSpawnContext,
 ): boolean => {
-  // Async exec/execFile do not forward options.stdio to their underlying spawn.
   if (candidate.method === "exec" || candidate.method === "execFile")
     return false;
-  const { options } = spawnArguments(candidate, context);
-  if (options === undefined) return false;
-  const expression = unwrapJavaScriptExpression(options).node;
-  if (context.isNullish(expression)) return false;
-  const lookup = staticObjectProperty(expression, "stdio", context.isNullish);
+  const { readOption } = spawnArguments(candidate, context);
+  const lookup = readOption("stdio");
   if (lookup.status !== "explicit") return false;
   const literal = readExactJavaScriptLiteral(lookup.value);
   if (!literal.found || typeof literal.value !== "string") return false;
   return rejectsStdioString(literal.value, candidate.method);
 };
 
-/**
- * Node's `fork` requires an explicit `stdio` array to carry exactly one IPC
- * channel. An array that provably omits `"ipc"` throws
- * ERR_CHILD_PROCESS_IPC_REQUIRED, and one that names `"ipc"` twice throws
- * ERR_IPC_ONE_PIPE; both throws are synchronous, before any child process
- * exists, so such a call is not a spawn at all. A string `stdio` is normalised
- * with a single `"ipc"` appended, so only the array form can be wrong; a spread
- * or unreadable element may still change the count and is therefore left alone.
- */
 const forkRejectsStdioArray = (
   candidate: SpawnCandidate,
   context: ChildSpawnContext,
 ): boolean => {
   if (candidate.method !== "fork") return false;
-  const { options } = spawnArguments(candidate, context);
-  if (options === undefined) return false;
-  const expression = unwrapJavaScriptExpression(options).node;
-  if (context.isNullish(expression)) return false;
-  const lookup = staticObjectProperty(expression, "stdio", context.isNullish);
+  const { readOption } = spawnArguments(candidate, context);
+  const lookup = readOption("stdio");
   if (lookup.status !== "explicit") return false;
   const value = unwrapJavaScriptExpression(lookup.value).node;
   if (!t.isArrayExpression(value)) return false;
@@ -588,31 +569,22 @@ const forkRejectsStdioArray = (
   return ipcCount !== 1;
 };
 
-/** Only proven invalid cwd paths or argv0 strings establish call-site rejection. */
 const rejectsProcessOptionLiteral = (
   candidate: SpawnCandidate,
   context: ChildSpawnContext,
 ): boolean => {
-  const { options } = spawnArguments(candidate, context);
-  if (options === undefined) return false;
-  const expression = unwrapJavaScriptExpression(options).node;
-  if (context.isNullish(expression)) return false;
+  const { readOption } = spawnArguments(candidate, context);
   for (const member of ["cwd", "argv0"] as const) {
-    const lookup = staticObjectProperty(expression, member, context.isNullish);
+    const lookup = readOption(member);
     if (lookup.status !== "explicit") continue;
     const value = unwrapJavaScriptExpression(lookup.value).node;
     if (context.isNullish(value)) continue;
-    // The value is read through the shared literal owner, so a no-substitution template
-    // literal counts as the string Node receives: measured on Node 24.22.1,
-    // `{cwd: \`/tmp\`}` and `{argv0: \`x\`}` both start a child.
     const literal = readExactJavaScriptLiteral(value);
     if (literal.found) {
       if (typeof literal.value === "string") continue;
       return true;
     }
     if (t.isStringLiteral(value)) continue;
-    // A constructor can return a URL or another accepted path value. Its name
-    // cannot prove that cwd is invalid, including qualified and custom constructors.
     if (member === "cwd" && t.isNewExpression(value)) continue;
     if (
       t.isObjectExpression(value) ||
@@ -630,13 +602,6 @@ const rejectsProcessOptionLiteral = (
   return false;
 };
 
-/**
- * Node validates the options object before creating anything, so a literal
- * primitive or literal array in that slot throws ERR_INVALID_ARG_TYPE
- * synchronously and no child process exists. `spawn` also rejects `null`
- * (`undefined` is its only exemption), while `fork` and `execFile` skip any
- * nullish options, and `exec` spreads its options and validates none of them.
- */
 const rejectsOptionsShape = (
   candidate: SpawnCandidate,
   context: ChildSpawnContext,
@@ -647,12 +612,16 @@ const rejectsOptionsShape = (
   if (options === undefined) return false;
   const value = unwrapJavaScriptExpression(options).node;
   if (context.isArray(value)) return true;
+  if (
+    candidate.method !== "execFile" &&
+    (t.isFunctionExpression(value) ||
+      t.isArrowFunctionExpression(value) ||
+      t.isClassExpression(value))
+  )
+    return true;
   const literal = readExactJavaScriptLiteral(value);
   if (literal.found)
     return !(candidate.method !== "spawn" && literal.value === null);
-  // An unshadowed `NaN` or `Infinity` is a number, and Node's options check
-  // rejects a number the same way it rejects any other primitive. `undefined`
-  // stays the one accepted global.
   if (
     t.isIdentifier(value) &&
     (value.name === "NaN" || value.name === "Infinity") &&
@@ -662,6 +631,201 @@ const rejectsOptionsShape = (
   return isUnpricedPrimitiveLiteral(value);
 };
 
+const rejectsCommand = (
+  candidate: SpawnCandidate,
+  context: ChildSpawnContext,
+): boolean => {
+  const [first] = candidate.node.arguments;
+  if (first === undefined) return true;
+  if (t.isSpreadElement(first)) return false;
+  const value = unwrapJavaScriptExpression(first).node;
+  if (context.isNullish(value)) return true;
+  const literal = readExactJavaScriptLiteral(value);
+  if (literal.found) {
+    if (typeof literal.value !== "string") return true;
+    if (literal.value.includes("\u0000")) return true;
+    return literal.value === "" && candidate.method !== "fork";
+  }
+  if (isUnpricedPrimitiveLiteral(value)) return true;
+  if (candidate.method === "fork")
+    return (
+      context.isArray(value) ||
+      t.isArrowFunctionExpression(value) ||
+      t.isFunctionExpression(value) ||
+      t.isRegExpLiteral(value)
+    );
+  return isObjectValuedSyntax(value, context);
+};
+
+const isObjectValuedSyntax = (
+  value: t.Node,
+  context: ChildSpawnContext,
+): boolean =>
+  context.isArray(value) ||
+  t.isObjectExpression(value) ||
+  t.isArrowFunctionExpression(value) ||
+  t.isFunctionExpression(value) ||
+  t.isClassExpression(value) ||
+  t.isRegExpLiteral(value) ||
+  t.isNewExpression(value);
+
+type ChildOptionValue =
+  | { readonly kind: "nullish" }
+  | { readonly kind: "null" }
+  | { readonly kind: "primitive"; readonly value: unknown }
+  | { readonly kind: "bigint" | "object" | "unknown" };
+
+const childOptionValue = (
+  node: t.Node,
+  context: ChildSpawnContext,
+  state: JavaScriptSemanticAnalysisState,
+): ChildOptionValue => {
+  const value = unwrapJavaScriptExpression(node).node;
+  const literal = readExactJavaScriptLiteral(value);
+  if (literal.found)
+    return literal.value === null
+      ? { kind: "null" }
+      : { kind: "primitive", value: literal.value };
+  if (context.isNullish(value)) return { kind: "nullish" };
+  if (
+    t.isIdentifier(value) &&
+    (value.name === "NaN" || value.name === "Infinity") &&
+    isUnshadowedGlobal(value, state, value.name)
+  )
+    return { kind: "primitive", value: Number(value.name) };
+  if (t.isNumericLiteral(value))
+    return { kind: "primitive", value: value.value };
+  if (
+    t.isUnaryExpression(value) &&
+    (value.operator === "-" || value.operator === "+")
+  ) {
+    const operand = unwrapJavaScriptExpression(value.argument).node;
+    if (t.isNumericLiteral(operand))
+      return {
+        kind: "primitive",
+        value: value.operator === "-" ? -operand.value : operand.value,
+      };
+    if (t.isBigIntLiteral(operand)) return { kind: "bigint" };
+  }
+  if (t.isBigIntLiteral(value)) return { kind: "bigint" };
+  if (isObjectValuedSyntax(value, context)) return { kind: "object" };
+  return { kind: "unknown" };
+};
+
+const provenOtherThan =
+  (accepts: (value: unknown) => boolean) =>
+  (option: ChildOptionValue): boolean =>
+    option.kind === "bigint" ||
+    option.kind === "object" ||
+    (option.kind === "primitive" && !accepts(option.value));
+
+const ALL_SPAWN_METHODS = ["spawn", "execFile", "exec", "fork"] as const;
+const isBoolean = (value: unknown) => typeof value === "boolean";
+
+const VALIDATED_CHILD_OPTIONS: readonly {
+  readonly member: string;
+  readonly methods: readonly JavaScriptSemanticChildProcessSpawn["method"][];
+  readonly rejects: (option: ChildOptionValue) => boolean;
+}[] = [
+  {
+    member: "timeout",
+    methods: ALL_SPAWN_METHODS,
+    rejects: provenOtherThan(
+      (value) =>
+        typeof value === "number" && Number.isInteger(value) && value >= 0,
+    ),
+  },
+  ...(["detached", "windowsHide", "windowsVerbatimArguments"] as const).map(
+    (member) => ({
+      member,
+      methods: ["spawn", "fork"] as const,
+      rejects: provenOtherThan(isBoolean),
+    }),
+  ),
+  {
+    member: "serialization",
+    methods: ["spawn", "fork"],
+    rejects: (option) =>
+      option.kind === "null" ||
+      provenOtherThan((value) => value === "json" || value === "advanced")(
+        option,
+      ),
+  },
+  {
+    member: "shell",
+    methods: ["spawn", "execFile"],
+    rejects: provenOtherThan(
+      (value) => isBoolean(value) || typeof value === "string",
+    ),
+  },
+  {
+    member: "maxBuffer",
+    methods: ["execFile", "exec"],
+    rejects: provenOtherThan(
+      (value) => typeof value === "number" && value >= 0,
+    ),
+  },
+];
+
+const rejectsValidatedOption = (
+  candidate: SpawnCandidate,
+  context: ChildSpawnContext,
+  state: JavaScriptSemanticAnalysisState,
+): boolean => {
+  const { readOption } = spawnArguments(candidate, context);
+  return VALIDATED_CHILD_OPTIONS.some(({ member, methods, rejects }) => {
+    if (!methods.includes(candidate.method)) return false;
+    const lookup = readOption(member);
+    return (
+      lookup.status === "explicit" &&
+      rejects(childOptionValue(lookup.value, context, state))
+    );
+  });
+};
+
+const rejectsCallback = (
+  candidate: SpawnCandidate,
+  context: ChildSpawnContext,
+): boolean => {
+  if (candidate.method !== "exec" && candidate.method !== "execFile")
+    return false;
+  const args = candidate.node.arguments;
+  if (args.slice(0, 4).some((argument) => t.isSpreadElement(argument)))
+    return false;
+  const second = args[1] && unwrapJavaScriptExpression(args[1]).node;
+  const third = args[2] && unwrapJavaScriptExpression(args[2]).node;
+  let callback: t.Node | undefined;
+  if (candidate.method === "exec") {
+    if (
+      second !== undefined &&
+      !context.isNullish(second) &&
+      !rejectsSemanticEventListener(second)
+    )
+      return false;
+    callback = third;
+  } else if (t.isObjectExpression(second) || t.isRegExpLiteral(second)) {
+    callback = third;
+  } else if (
+    second === undefined ||
+    context.isArray(second) ||
+    context.isNullish(second)
+  ) {
+    if (
+      third !== undefined &&
+      !context.isNullish(third) &&
+      !rejectsSemanticEventListener(third)
+    )
+      return false;
+    callback = args[3];
+  } else {
+    return false;
+  }
+  return (
+    callback !== undefined &&
+    !context.isNullish(callback) &&
+    rejectsSemanticEventListener(callback)
+  );
+};
 /**
  * The exact-value reader deliberately refuses to price a BigInt, a non-finite
  * numeric literal such as `1e400`, and a negated numeric literal such as `-0`.
@@ -675,24 +839,19 @@ const isUnpricedPrimitiveLiteral = (value: t.Node): boolean => {
   if (t.isNumericLiteral(value) || t.isBigIntLiteral(value)) return true;
   if (!t.isUnaryExpression(value)) return false;
   if (value.operator === "void") return false;
-  // `!` and `~` always yield a primitive, whatever their operand.
   if (value.operator === "!" || value.operator === "~") return true;
   if (value.operator !== "+" && value.operator !== "-") return false;
   const argument = unwrapJavaScriptExpression(value.argument).node;
   return t.isNumericLiteral(argument) || t.isBigIntLiteral(argument);
 };
 
-/**
- * Without a string or array `stdio`, Node's `fork` pipes the standard streams
- * when `silent` is truthy and inherits them otherwise.
- */
 const unsetStdioMode = (
-  options: t.Node,
+  readOption: ChildSpawnArguments["readOption"],
   method: JavaScriptSemanticChildProcessSpawn["method"],
   context: ChildSpawnContext,
 ): string => {
   if (method !== "fork") return "default";
-  const silent = staticObjectProperty(options, "silent", context.isNullish);
+  const silent = readOption("silent");
   if (silent.status === "missing") return "default";
   if (silent.status !== "explicit") return "dynamic";
   const value = unwrapJavaScriptExpression(silent.value).node;

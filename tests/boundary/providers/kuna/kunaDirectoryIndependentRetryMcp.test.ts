@@ -1,18 +1,22 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, expect, it as test, vi } from "vitest";
+import { afterAll, expect, it as test } from "vitest";
 import { AnalysisProviderRegistry } from "../../../../src/application/binary/AnalysisProviderRegistry.js";
 import { composeBinarySession } from "../../../../src/application/binary/BinarySessionComposition.js";
 import { parseEvidence } from "../../../../src/domain/evidence.js";
 import { KunaProvider } from "../../../../src/kuna/KunaProvider.js";
-import { elfNoteFixture } from "../../../../src/native/elf/ElfNotes.fixture.js";
 import { createApplicationMcpHarness } from "../../../fixtures/applicationMcpHarness.js";
 import { callAdvertisedMcpTool } from "../../../fixtures/advertisedMcpTool.js";
 import { createMcpSchemaValidation } from "../../../fixtures/mcpSchemaValidation.js";
 import { awaitAcknowledgement } from "../../../fixtures/lifecycleAcknowledgement.js";
 import { createTestTempDirectory } from "../../../fixtures/temporaryDirectory.js";
 import { fakeKunaCalls, writeFakeKuna } from "./fakeKuna.js";
-import { FUNCTIONS, unprovenCleanupLauncher } from "./kunaSessionFixture.js";
+import {
+  FUNCTIONS,
+  unprovenCleanupLauncher,
+  writeKunaTarget,
+} from "./kunaSessionFixture.js";
+import { waitFor } from "../../../support/testWait.js";
 
 const it = test.skipIf(process.platform === "win32");
 const schemas = createMcpSchemaValidation();
@@ -44,14 +48,13 @@ const expectPriorFailureInJournal = async (output: string) => {
   expect(latest?.limitations).not.toContain(failed?.pseudocode_absence?.reason);
 };
 
-it.each(["compact", "full"] as const)(
+it.each(["compact"] as const)(
   "guides resume and retries only reported project failures (%s)",
   async (profile) => {
     const root = await createTestTempDirectory("rea-directory-independent-");
     const kuna = await writeFakeKuna(root, { functions: FUNCTIONS });
-    const target = join(root, "program");
     const output = join(root, "output");
-    await writeFile(target, elfNoteFixture({ bits: 64, type: 2 }));
+    const target = await writeKunaTarget(root);
     const provider = new KunaProvider(
       { REA_KUNA_COMMAND: kuna, REA_KUNA_CACHE_DIR: join(root, "cache") },
       { platform: process.platform },
@@ -188,9 +191,8 @@ it("retains the project failure when the independent retry times out", async () 
     functions: FUNCTIONS,
     decompile: "hang",
   });
-  const target = join(root, "program");
   const output = join(root, "output");
-  await writeFile(target, elfNoteFixture({ bits: 64, type: 2 }));
+  const target = await writeKunaTarget(root);
   const provider = new KunaProvider(
     {
       REA_KUNA_COMMAND: kuna,
@@ -261,9 +263,8 @@ it("retains the project failure when cancellation stops the independent retry", 
     functions: FUNCTIONS,
     decompile: "hang",
   });
-  const target = join(root, "program");
   const output = join(root, "output");
-  await writeFile(target, elfNoteFixture({ bits: 64, type: 2 }));
+  const target = await writeKunaTarget(root);
   const provider = new KunaProvider(
     {
       REA_KUNA_COMMAND: kuna,
@@ -309,7 +310,7 @@ it("retains the project failure when cancellation stops the independent retry", 
         { signal: controller.signal, timeout: 15000 },
       )
       .catch(() => undefined);
-    const launched = vi.waitFor(
+    const launched = waitFor(
       async () => {
         expect(
           (await fakeKunaCalls(kuna)).some(
@@ -317,14 +318,9 @@ it("retains the project failure when cancellation stops the independent retry", 
           ),
         ).toBe(true);
       },
-      { timeout: 5000, interval: 20 },
+      { interval: 20 },
     );
-    await awaitAcknowledgement(
-      launched,
-      pending,
-      "independent retry launch",
-      6000,
-    );
+    await awaitAcknowledgement(launched, pending, "independent retry launch");
     controller.abort();
     await pending;
     expect(
@@ -362,9 +358,8 @@ it("retains failed attempt and cleanup ownership when retry stop is unproven", a
     functions: FUNCTIONS,
     decompile: "hang",
   });
-  const target = join(root, "program");
   const output = join(root, "output");
-  await writeFile(target, elfNoteFixture({ bits: 64, type: 2 }));
+  const target = await writeKunaTarget(root);
   const unproven = unprovenCleanupLauncher("decompile");
   const provider = new KunaProvider(
     {

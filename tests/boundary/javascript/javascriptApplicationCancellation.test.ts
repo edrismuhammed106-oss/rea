@@ -1,12 +1,13 @@
 import { setImmediate } from "node:timers";
 import { mkdir, open, realpath, symlink, writeFile } from "node:fs/promises";
+import { javascriptSourceAnalysis } from "../../../src/composition/javascriptSourceAnalysis.js";
 import { basename, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 import {
   ArtifactResourceScope,
   type ArtifactResourceOwner,
-} from "../../../src/artifacts/ArtifactResourceScope.js";
+} from "../../../src/resources/ArtifactResourceScope.js";
 import { analyzeJavaScriptApplication as analyzeOwnedApplication } from "../../../src/application/javascript/JavaScriptApplicationService.js";
 import { javascriptApplicationAnalysisResultSchema } from "../../../src/domain/javascript/javascriptApplicationAnalysis.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
@@ -39,7 +40,6 @@ it.each(["worker-phase", "final-cleanup", "no-cancellation"] as const)(
         }
         await originalClose.call(this);
       });
-    // Exercise physical finalization even after the one healthy source finishes.
     const reuse = vi
       .spyOn(JavaScriptAnalysisWorker.prototype, "canReuse")
       .mockReturnValue(false);
@@ -57,6 +57,7 @@ it.each(["worker-phase", "final-cleanup", "no-cancellation"] as const)(
       { input_path: root, format: "directory" },
       scope,
       {
+        sourceAnalysis: javascriptSourceAnalysis,
         signal: controller.signal,
         progress: {
           async report(event) {
@@ -130,6 +131,7 @@ it("retains worker cleanup when progress reporting fails during analysis", async
     { input_path: root, format: "directory" },
     scope,
     {
+      sourceAnalysis: javascriptSourceAnalysis,
       progress: {
         async report(event) {
           if (
@@ -185,7 +187,10 @@ it.each(["during cleanup", "on the next control turn"] as const)(
     const result = await analyzeOwnedApplication(
       { input_path: selected, format: "directory" },
       scope,
-      { signal: controller.signal },
+      {
+        sourceAnalysis: javascriptSourceAnalysis,
+        signal: controller.signal,
+      },
     );
     if (result.ok) throw new Error("Cancelled handoff must not succeed");
     expect(result.error.cause).toBe(reason);
@@ -446,8 +451,6 @@ it("honors control turns and cancellation while preparing one large source for o
   const reason = { request: "caller cancelled JavaScript analysis" };
   const phases: string[] = [];
   let turns = 0;
-  // Count event-loop turns once the file starts; parsing, analysis and
-  // projection of this one file must leave room for them.
   const tick = (): void => {
     turns += 1;
     if (turns === 3) controller.abort(reason);
@@ -598,6 +601,7 @@ it("keeps the exact retained descriptor owner through application failure transl
   const result = await analyzeOwnedApplication(
     { input_path: root, format: "directory" },
     scope,
+    { sourceAnalysis: javascriptSourceAnalysis },
   );
   if (result.ok) throw new Error("Expected retained cleanup to block analysis");
   expect(result.error.cleanupIncomplete).toBe(true);

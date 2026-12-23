@@ -22,7 +22,7 @@ import {
 import { resolvedAnalysisError } from "../../../../src/domain/analysisErrorBase.js";
 import { parseBinaryTarget } from "../../../../src/application/BinaryTargetResolver.js";
 import { NativeMacOSProvider } from "../../../../src/native/NativeMacOSProvider.js";
-import { ArtifactResourceScope } from "../../../../src/artifacts/ArtifactResourceScope.js";
+import { ArtifactResourceScope } from "../../../../src/resources/ArtifactResourceScope.js";
 import {
   withSignatureTarget,
   verifySignatureTarget,
@@ -31,7 +31,7 @@ import {
   NativeCommandFailure,
   XcrunCommandRunner,
   type NativeCommandRunner,
-} from "../../../../src/native/CommandRunner.js";
+} from "../../../../src/providers/NativeCommandRunner.js";
 import { inspectSignatureSchema } from "../../../../src/domain/native/nativeInspection.js";
 import { err, ok } from "../../../../src/domain/result.js";
 import { projectAnalysisError } from "../../../../src/domain/analysisErrorProjection.js";
@@ -39,7 +39,6 @@ import { createTestTempDirectory } from "../../../fixtures/temporaryDirectory.js
 
 const CONTENT = "registered executable bytes";
 const runFile = promisify(execFile);
-// Respect the caller's selected developer tools without passing the ambient environment.
 const realXcrunRunner = () =>
   new XcrunCommandRunner(
     process.env.DEVELOPER_DIR === undefined
@@ -95,10 +94,11 @@ const registerSignatureObservationCases = () => {
       signed: true,
       identifier: "com.example.fixture",
       designated_requirement: "identifier com.example.fixture",
-      limitations: expect.arrayContaining([
-        "Inspected a digest-verified Mach-O byte snapshot; filesystem-bound signing context and trust validation are not examined.",
-        expect.stringContaining("Partial signature coverage:"),
-      ]),
+      slices: {
+        architectures: target.availableArchitectures,
+        checked: target.availableArchitectures,
+        unsigned: [],
+      },
     });
   });
 
@@ -180,8 +180,6 @@ const registerSignatureIdentityGuardCases = () => {
         else if (change === "rewrite") {
           const before = await lstat(path);
           await writeFile(path, CONTENT);
-          // Identical writes may share a filesystem clock tick. Make the
-          // metadata change observed by the target guard explicit.
           await utimes(path, before.atimeMs / 1000, before.mtimeMs / 1000 + 1);
         } else {
           const replacement = `${path}.replacement`;

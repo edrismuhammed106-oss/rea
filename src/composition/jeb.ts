@@ -1,4 +1,4 @@
-import type { JebAnalysisPort } from "../application/jeb/JebAnalysisPort.js";
+import type { JebAnalysisPort } from "../ports/jeb/JebAnalysisPort.js";
 import { parseJebMcpTimeoutMs } from "../config/environment.js";
 import { ConfigurationError } from "../domain/configurationErrors.js";
 import { AnalysisInputError } from "../domain/analysisErrorCore.js";
@@ -8,12 +8,6 @@ import { err } from "../domain/result.js";
 import type { JebMcpConnectionFactory } from "../jeb/JebMcpConnection.js";
 import { JebProvider } from "../jeb/JebProvider.js";
 
-/**
- * Construct one JEB provider bound to the caller-selected MCP endpoint. An
- * unusable endpoint makes only JEB unavailable; every other CLI command and
- * MCP tool is composed alongside it. An invalid launch timeout stays
- * unavailable until the accepted operation supplies jeb.mcp_timeout_ms.
- */
 export const createJebAnalysisProvider = (
   environment: Readonly<Record<string, string | undefined>> = process.env,
   connectionFactory?: JebMcpConnectionFactory,

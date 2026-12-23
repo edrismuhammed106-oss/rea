@@ -1,3 +1,4 @@
+import { HOST_PLATFORM } from "../../../src/platform/HostPlatform.js";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -42,8 +43,6 @@ it.each(["codebuddy", "workbuddy"] as const)(
       status: "unchanged",
     });
 
-    // This field has no established native interpretation in the documented
-    // stdio-only profile. Its presence does not erase the parsed REA launcher.
     const source = `${JSON.stringify({
       mcpServers: {
         rea: {
@@ -70,6 +69,7 @@ it.each(["codebuddy", "workbuddy"] as const)(
     expect(
       (
         await readClientRegistrationStatuses(home, undefined, {
+          platform: HOST_PLATFORM.platform,
           environment,
           selectedClientIds: [name],
         })

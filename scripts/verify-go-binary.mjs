@@ -8,14 +8,15 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
 import { parseEvidence } from "../dist/domain/evidence.js";
 import { goBinarySchema } from "../dist/domain/go/goBinary.js";
-import { PrivateRuntimeRoot } from "../dist/process/PrivateRuntimeRoot.js";
-import { AnalysisCleanupLease } from "../dist/artifacts/AnalysisCleanupLease.js";
+import { AnalysisCleanupLease } from "../dist/resources/AnalysisCleanupLease.js";
 import { artifactMcpCall } from "./lib/artifact-e2e.mjs";
 import { requireMcpOutput } from "./lib/mcp-verifier-results.mjs";
 import { createVerifierRun, completeVerifierRun } from "./lib/verifier-run.mjs";
 import { createVerifierCommands } from "./lib/verify-commands.mjs";
 import { createOwnedMcpStdioTransport } from "./lib/owned-mcp-stdio.mjs";
 import { closeVerifierResources } from "./lib/verifier-cleanup.mjs";
+import { VerifierFixture } from "./lib/verifier-fixture.mjs";
+import { completeEvidenceClient } from "./lib/complete-evidence.mjs";
 
 const commands = await createVerifierCommands();
 const compiler = process.env.REA_VERIFY_GO_COMMAND ?? "go";
@@ -25,8 +26,7 @@ if (process.env.REA_VERIFY_GO_COMMAND !== undefined && !isAbsolute(compiler))
   );
 let compilerVersion = null;
 const run = createVerifierRun();
-const root = await PrivateRuntimeRoot.create({ prefix: "rea-go-verifier-" });
-// Keep Go's directory enumeration below the private root's Windows ownership lease.
+const root = await VerifierFixture.open({ prefix: "rea-go-verifier-" });
 const sourceRoot = join(root.path, "source");
 const entrypoint = fileURLToPath(new URL("./rea.mjs", import.meta.url));
 const environment = Object.fromEntries(
@@ -49,7 +49,6 @@ const goEnvironment = {
   GOCACHE: join(root.path, "cache"),
   GOMODCACHE: join(root.path, "modules"),
   GOTMPDIR: join(root.path, "tmp"),
-  // Go's own verifier seam isolates telemetry; no global configuration is changed.
   TEST_TELEMETRY_DIR: join(root.path, "telemetry"),
 };
 let client;
@@ -60,7 +59,7 @@ const cleanup = new AnalysisCleanupLease(async () => {
     () => transport?.close(),
     () => commands.close(),
   ]);
-  await root.close();
+  await root.release();
 }, [root.path]);
 const targets = [
   ["linux", "amd64", "elf", 64, "little"],
@@ -77,7 +76,9 @@ const verified = [];
 const omittedCoverage = [];
 const failures = [];
 try {
-  client = new Client({ name: "go-binary-verifier", version: "1" });
+  client = completeEvidenceClient(
+    new Client({ name: "go-binary-verifier", version: "1" }),
+  );
   transport = await createOwnedMcpStdioTransport({
     command: process.execPath,
     arguments: [entrypoint, "mcp"],
@@ -136,7 +137,7 @@ try {
       const sectionless = join(root.path, "linux-amd64-sectionless");
       const bytes = Buffer.from(await readFile(path));
       bytes.fill(0, 40, 48); // ELF64 e_shoff.
-      bytes.fill(0, 58, 64); // e_shentsize, e_shnum and e_shstrndx.
+      bytes.fill(0, 58, 64);
       await writeFile(sectionless, bytes);
       const sectionlessInfo = await verify(
         sectionless,
@@ -168,8 +169,6 @@ try {
       pieBytes.fill(0, 58, 64);
       const pieSectionless = `${pie}-sectionless`;
       await writeFile(pieSectionless, pieBytes);
-      // Keep the producer image as the independent oracle. Removing section
-      // headers must preserve every metadata field and original source span.
       const retainedInfo = await verify(
         pieSectionless,
         target,
@@ -368,6 +367,8 @@ async function inspect(mode, path, includeStringLiterals = false) {
       "inspect-go-binary",
       path,
       ...(includeStringLiterals ? ["--include-string-literals"] : []),
+      "--detail",
+      "complete",
       "--json",
     ];
     const { stdout } = await commands.exec(process.execPath, args, {
@@ -378,11 +379,14 @@ async function inspect(mode, path, includeStringLiterals = false) {
     envelope = JSON.parse(stdout);
   } else {
     const argumentsPayload = includeStringLiterals
-      ? { path, include_string_literals: true }
-      : { path };
+      ? { path, include_string_literals: true, detail: "complete" }
+      : { path, detail: "complete" };
     const response = await artifactMcpCall(
       client,
-      { name: "inspect_go_binary", arguments: argumentsPayload },
+      {
+        name: "inspect_go_binary",
+        arguments: { ...argumentsPayload, detail: "complete" },
+      },
       { timeout: 30_000 },
     );
     envelope = requireMcpOutput(response, "inspect_go_binary");
@@ -390,7 +394,7 @@ async function inspect(mode, path, includeStringLiterals = false) {
   const evidence = parseEvidence(envelope);
   assert.equal(evidence.subject.local_path, path);
   const report = goBinarySchema.parse(evidence.normalized_result);
-  assert.equal(evidence.subject.digest.sha256, report.artifact.sha256);
+  assert.equal(evidence.subject.identity.sha256, report.artifact.sha256);
   return { evidence, report };
 }
 
@@ -450,7 +454,7 @@ async function verify(
     assert.equal(report.format, target[2]);
     assert.equal(report.architecture, target[1]);
     assert.equal(
-      evidence.subject.architecture,
+      evidence.subject.identity.architecture,
       { amd64: "x86_64", 386: "x86", arm64: "arm64", mips: "mips" }[
         target[1]
       ] ?? null,
@@ -555,7 +559,6 @@ function normalizeModule(module) {
 }
 
 function normalizeObservedModule(module) {
-  // debug/buildinfo JSON represents both absent and explicitly empty sums as "".
   const identity = (value) => ({
     ...value,
     sum: value.sum === "" ? null : value.sum,

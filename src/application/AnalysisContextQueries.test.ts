@@ -10,14 +10,14 @@ import {
   createAnalysisExecution,
   type AnalysisOperationPort,
   type AnalysisExecution,
-} from "./AnalysisProvider.js";
+} from "../ports/AnalysisProvider.js";
 import {
   AnalysisCapabilityUnavailableError,
   AnalysisCancelledError,
   AnalysisOutputError,
   AnalysisProtocolError,
 } from "../domain/analysisErrorCore.js";
-import { AnalysisCleanupLease } from "../artifacts/AnalysisCleanupLease.js";
+import { AnalysisCleanupLease } from "../resources/AnalysisCleanupLease.js";
 import { projectAnalysisError } from "../domain/analysisErrorProjection.js";
 import {
   primaryAnalysisError,
@@ -525,6 +525,9 @@ it("waits for late facet cleanup after cancellation and retains its owner", asyn
 
 it("reports cancellation after a late successful facet that ignored its signal", async () => {
   const controller = new AbortController();
+  controller.signal.addEventListener("abort", (event) => {
+    event.stopImmediatePropagation();
+  });
   const started = createDeferred<void>();
   const late = createDeferred<Result<AnalysisExecution, AnalysisError>>();
   const pending = inspectAddressContext(

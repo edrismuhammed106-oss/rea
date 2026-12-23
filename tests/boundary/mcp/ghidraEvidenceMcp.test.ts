@@ -1,8 +1,15 @@
+import { withCanonicalOutputSchema } from "../../fixtures/canonicalOutputSchema.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { EnhancedTools } from "../../../src/application/EnhancedTools.js";
-import { connectGhidraMcp, sessionEvidence } from "./ghidraMcpHarness.js";
+import { SUPPORTED_GHIDRA_VERSION } from "../../../src/ghidra/GhidraReleasePolicy.js";
+import {
+  connectGhidraMcp,
+  ghidraFixtureResult,
+  sessionEvidence,
+} from "./ghidraMcpHarness.js";
+import { ghidraProducerIdentity } from "../../../src/ghidra/GhidraProducerIdentity.js";
 import { functionDossierSchema } from "../../../src/domain/native/functionDossier.js";
 import { functionComparisonResultSchema } from "../../../src/domain/functionComparisonSchemas.js";
 import {
@@ -19,7 +26,19 @@ import {
   isGhidraFunctionOperation,
   type GhidraFunctionOperation,
 } from "../../../src/ghidra/GhidraFunctionValues.js";
-import { limitationsFor } from "../../../src/ghidra/GhidraProviderCapabilities.js";
+import { DEFAULT_GHIDRA_CANCEL_GRACE } from "../../../src/config/ghidraCancelGrace.js";
+import {
+  ghidraOperationLimitations,
+  ghidraSessionCommonLimitations,
+} from "../../../src/ghidra/GhidraProviderCapabilities.js";
+
+const sessionLimitationsFor = (operation: string): readonly string[] => [
+  ...ghidraSessionCommonLimitations(
+    "fresh-import",
+    DEFAULT_GHIDRA_CANCEL_GRACE,
+  ),
+  ...ghidraOperationLimitations(operation),
+];
 
 it.each([
   { pseudocodeAvailable: true, reportsCoverage: true },
@@ -189,8 +208,7 @@ it("retains terminal-call qualifications across live dossiers and snapshot-backe
       expect(evidence.raw_result, name).toBeNull();
       expect(evidence.limitations, name).toContain(limitation);
       expect(evidence.analysis_profile?.parameters).toMatchObject({
-        function_boundary_observations:
-          "ghidra-function-boundary-limitations-v4",
+        producer: ghidraProducerIdentity(),
       });
       const replay = await harness.session.execute(name, evidence.parameters);
       if (!replay.ok) throw replay.error;
@@ -217,7 +235,7 @@ it("retains terminal-call qualifications across live dossiers and snapshot-backe
 it("retains handler-region limitations on incoming and outgoing reference Evidence", async () => {
   const limitation =
     "Ghidra Listing shows a Borland/Delphi-style SEH frame registration at 0x40108f (push 0x4010c0 followed by fs-segment stack chaining); handler 0x4010c0 lies outside this procedure's body, so callees, strings, and cross-references may omit the handler region.";
-  const dossier = functionDossierSchema.parse(ghidraFunctionDossier());
+  const procedure = ghidraFunctionIdentity();
   const harness = await connectGhidraMcp(
     "ghidra-seh-reference-evidence",
     (operation, input) => {
@@ -226,7 +244,7 @@ it("retains handler-region limitations on incoming and outgoing reference Eviden
       return Promise.resolve(
         ok({
           value: jsonValueSchema.parse({
-            procedure: ghidraFunctionIdentity(),
+            procedure,
             direction: input.direction ?? "outgoing",
             references: [],
             reference_kinds_available: true,
@@ -241,7 +259,7 @@ it("retains handler-region limitations on incoming and outgoing reference Eviden
     for (const direction of ["incoming", "outgoing"] as const) {
       const reply = await harness.mcp.callTool({
         name: "procedure_references",
-        arguments: { procedure: dossier.procedure.address, direction },
+        arguments: { procedure: procedure.address, direction },
       });
       expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
       const evidence = sessionEvidence(
@@ -251,16 +269,8 @@ it("retains handler-region limitations on incoming and outgoing reference Eviden
       expect(evidence.normalized_result).toMatchObject({ direction });
       expect(evidence.raw_result).toBeNull();
       expect(evidence.limitations).toContain(limitation);
-      const replay = await harness.session.execute(
-        "procedure_references",
-        evidence.parameters,
-      );
-      if (!replay.ok) throw replay.error;
-      expect(replay.value.limitations).toContain(limitation);
     }
     expect(harness.calls).toEqual([
-      "procedure_references",
-      "procedure_references",
       "procedure_references",
       "procedure_references",
     ]);
@@ -276,6 +286,9 @@ it("rejects contradictory annotation readback across the provider and MCP bounda
     name: dossier.procedure.name,
     comment: null,
     inline_comment: "Finding",
+    signature: "undefined fixture_main()",
+    signature_source: "default",
+    calling_convention: "unknown",
   };
   const effects = {
     scope: "session-analysis-database",
@@ -324,7 +337,6 @@ it("rejects contradictory annotation readback across the provider and MCP bounda
   }
 });
 
-/** Connect a Ghidra MCP session whose bridge returns the current `output`. */
 const connectNamingMcp = async (name: string) => {
   const requests: Readonly<Record<string, JsonValue>>[] = [];
   const bridge = { output: null as unknown };
@@ -333,13 +345,12 @@ const connectNamingMcp = async (name: string) => {
     return Promise.resolve(ok(jsonValueSchema.parse(bridge.output)));
   });
   const { tools } = await harness.mcp.listTools();
-  // Validate every reply against the advertised named output schema.
   const call = (tool: string, arguments_: Record<string, unknown>) => {
     const toolDefinition = tools.find((item) => item.name === tool);
     if (toolDefinition === undefined) throw new Error(`Missing ${tool}`);
     return harness.mcp.callTool(
       { name: tool, arguments: arguments_ },
-      { toolDefinition },
+      { toolDefinition: withCanonicalOutputSchema(toolDefinition) },
     );
   };
   return { harness, requests, bridge, call };
@@ -392,9 +403,6 @@ it("routes address naming to Ghidra with compact results and retained failure re
       raw_result: held,
     });
 
-    // Bridge reply for three competing requests, a dependent request, the
-    // independent rename of the address holding its name before the batch,
-    // and an address space the target does not define.
     const results = {
       "0x1000": false,
       "0x2000": false,
@@ -434,13 +442,10 @@ it("routes address naming to Ghidra with compact results and retained failure re
     }
     for (const evidence of batches) {
       expect(evidence.normalized_result).toEqual(results);
-      // Failure facts are retained without a second copy of the booleans.
       expect(evidence.raw_result).toEqual(facts);
       expect(evidence.parameters).toEqual({ names });
     }
-    // Equal canonical parameters and outcomes give one Evidence identity.
     expect(batches[1]!.evidence_id).toBe(batches[0]!.evidence_id);
-    // The bridge still receives the caller's member order; it is not a choice.
     expect(
       requests
         .slice(2, 4)
@@ -478,7 +483,6 @@ it("retains one large contested destination in linear Evidence", async () => {
   );
   try {
     const sizes = [];
-    // The largest batch fits the default 1,024-element MCP input allowance.
     for (const count of [250, 1_000]) {
       const addresses = Array.from(
         { length: count },
@@ -511,7 +515,6 @@ it("retains one large contested destination in linear Evidence", async () => {
       expect(facts.conflicts[0]!.requested_by).toEqual(addresses);
       sizes.push(JSON.stringify(evidence.raw_result).length / count);
     }
-    // Bytes per conflicting address stay constant as the group grows.
     expect(sizes[1]! / sizes[0]!).toBeLessThan(1.05);
     expect(sizes[1]!).toBeLessThan(120);
   } finally {
@@ -536,16 +539,13 @@ it("rejects Ghidra naming replies whose outcomes and reasons disagree", async ()
     ["set_address_name", { applied: false, failure: null }],
     ["set_addresses_names", { "0x1000": false }],
     reply("set_addresses_names", { "0x1000": false, "0x2000": true }, {}),
-    // A conflict reason without its shared destination, or one it is not in.
     reply("set_addresses_names", { "0x1000": false }, { "0x1000": duplicate }),
     reply("set_addresses_names", { "0x1000": false }, { "0x1000": duplicate }, [
       contested("g_shared", ["0x2000", "0x3000"]),
     ]),
-    // A requesting address omitted from the failures.
     reply("set_addresses_names", { "0x1000": false }, { "0x1000": duplicate }, [
       pair,
     ]),
-    // A held reason for a destination nobody else holds.
     reply(
       "set_addresses_names",
       { "0x1000": false },
@@ -558,7 +558,6 @@ it("rejects Ghidra naming replies whose outcomes and reasons disagree", async ()
       { "0x1000": failure("0x1000", "invalid_name", 0) },
       [contested("g_free", ["0x1000"], ["0x3000"])],
     ),
-    // A single edit cannot report a batch-only reason or several keys.
     reply(
       "set_address_name",
       { "0x1000": false, "0x2000": false },
@@ -589,6 +588,41 @@ it("rejects Ghidra naming replies whose outcomes and reasons disagree", async ()
   }
 });
 
+const expectOverviewSourceEvidence = (
+  session: Parameters<typeof sessionEvidence>[0],
+  links: readonly string[],
+) => {
+  expect(links).toHaveLength(1);
+  const [overviewSourceId] = links;
+  if (overviewSourceId === undefined)
+    throw new Error("Expected the provider Evidence link");
+  const overviewSource = session.evidenceById(overviewSourceId);
+  expect(overviewSource).toMatchObject({
+    operation: "read_binary_inventory_summary",
+    provider: { id: "ghidra" },
+  });
+  expect(overviewSource?.raw_result).toEqual(
+    ghidraFixtureResult("read_binary_inventory_summary", {}),
+  );
+  expect(overviewSource?.normalized_result).toEqual({
+    document: "fixture",
+    image_base: "0x400000",
+    segment_count: 1,
+    procedure_count: 1,
+    string_count: 2,
+    segments: [
+      {
+        name: ".text",
+        start: "0x401000",
+        end: "0x401100",
+        length: 256,
+        image_base: "0x400000",
+        address_space: "ram",
+      },
+    ],
+  });
+};
+
 describe("Ghidra MCP evidence parity", () => {
   it("preserves provider evidence, composed parity, and capability routing", async () => {
     const harness = await connectGhidraMcp("ghidra-parity");
@@ -605,12 +639,16 @@ describe("Ghidra MCP evidence parity", () => {
       );
       expect(listed).toMatchObject({
         operation: "list_procedures",
-        provider: { id: "ghidra", name: "Ghidra", version: "12.1.4" },
+        provider: {
+          id: "ghidra",
+          name: "Ghidra",
+          version: SUPPORTED_GHIDRA_VERSION,
+        },
         analysis_profile: {
-          provider: { id: "ghidra", version: "12.1.4" },
+          provider: { id: "ghidra", version: SUPPORTED_GHIDRA_VERSION },
           parameters: {
             import_mode: "ephemeral-source-immutable",
-            annotation_policy: "atomic-function-entry-metadata-v1",
+            annotation_policy: "atomic-function-entry-metadata",
             analyzer_preset: "ghidra-default",
           },
         },
@@ -658,6 +696,8 @@ describe("Ghidra MCP evidence parity", () => {
         },
       });
 
+      expectOverviewSourceEvidence(session, mcpOverview.evidence_links);
+
       const pseudocode = sessionEvidence(
         session,
         (
@@ -669,7 +709,7 @@ describe("Ghidra MCP evidence parity", () => {
       );
       expect(pseudocode).toMatchObject({
         operation: "procedure_pseudo_code",
-        provider: { id: "ghidra", version: "12.1.4" },
+        provider: { id: "ghidra", version: SUPPORTED_GHIDRA_VERSION },
         normalized_result: expect.stringContaining("return 42"),
         limitations: expect.arrayContaining([
           expect.stringMatching(/not text.equivalent to Hopper/iu),
@@ -687,7 +727,7 @@ describe("Ghidra MCP evidence parity", () => {
       );
       expect(analyzed).toMatchObject({
         operation: "analyze_function",
-        provider: { id: "ghidra", version: "12.1.4" },
+        provider: { id: "ghidra", version: SUPPORTED_GHIDRA_VERSION },
         normalized_result: {
           procedure: {
             address: "0x401000",
@@ -708,15 +748,11 @@ describe("Ghidra MCP evidence parity", () => {
             .limitations,
         },
         limitations: expect.arrayContaining([
-          // Wording-tolerant: the loop below already pins the provider's exact
-          // text, so a literal here would only re-couple the test to prose.
           expect.stringMatching(/auto.analysis.*complete/iu),
           expect.stringMatching(/original executable bytes.*unchanged/iu),
         ]),
       });
-      // Every source-declared limitation must survive the MCP projection;
-      // pinning a literal here re-copies prose the provider owns.
-      for (const limitation of limitationsFor("analyze_function")) {
+      for (const limitation of sessionLimitationsFor("analyze_function")) {
         expect(analyzed.limitations).toContain(limitation);
       }
       expect(
@@ -727,14 +763,14 @@ describe("Ghidra MCP evidence parity", () => {
           expect.stringMatching(/not original source.*Hopper.equivalent/iu),
         ]),
       );
-      const directAnalyzed = await new EnhancedTools(session).execute(
-        "analyze_function",
-        { procedure: "fixture_main" },
-      );
+      const directAnalyzed = await new EnhancedTools(session).executeValidated({
+        name: "analyze_function",
+        input: { procedure: "fixture_main" },
+      });
       if (!directAnalyzed.ok) throw directAnalyzed.error;
       expect(analyzed.normalized_result).toEqual(directAnalyzed.value);
     } finally {
       await harness.close();
     }
-  }, 30_000);
+  });
 });

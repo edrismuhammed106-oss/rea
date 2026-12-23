@@ -3,13 +3,14 @@ import { describe, expect, it } from "vitest";
 import { launchAnalysisSetting } from "./config/analysisSettings.js";
 import { runtimeAnalysisConfig } from "./config/runtimeAnalysisSettings.js";
 import { runWithAnalysisOperationSnapshot } from "./domain/analysisOperationSnapshot.js";
+import { DEFAULT_GHIDRA_STARTUP_TIMEOUT_MS } from "./domain/analysisResourceLimits.js";
 import { ConfigurationError } from "./domain/configurationErrors.js";
 import {
-  defaultHopperLauncherPath,
   inspectNativeAnalysisConfiguration,
   parseConfig,
 } from "./config/parseConfig.js";
 import {
+  parseEnvironment,
   parseEnvironmentValues,
   parseJebMcpTimeoutMs,
 } from "./config/environment.js";
@@ -24,8 +25,21 @@ it("still rejects a NUL in an unresolved expression", () => {
   if (!result.ok) expect(JSON.stringify(result.error)).not.toContain("private");
 });
 
+it("refuses an unsafe ASAR listing launch value at registration", () => {
+  const setting = "REA_ASAR_MAX_LISTING_BYTES";
+  const environment = { [setting]: "9007199254740992" };
+  expect(
+    launchAnalysisSetting("asar.max_listing_bytes", environment),
+  ).toMatchObject({
+    ok: false,
+    error: {
+      _tag: "ConfigurationError",
+      settings: [expect.objectContaining({ setting })],
+    },
+  });
+});
+
 it.each([
-  ["asar.max_listing_bytes", "REA_ASAR_MAX_LISTING_BYTES", "9007199254740992"],
   [
     "ghidra.value_flow_max_operations",
     "REA_GHIDRA_VALUE_FLOW_MAX_OPERATIONS",
@@ -54,7 +68,6 @@ it.each([
     );
     const live = runtimeAnalysisConfig(parsed.value);
     const read = (): unknown => {
-      if (id === "asar.max_listing_bytes") return live;
       if (id === "ghidra.value_flow_max_operations")
         return live.ghidraValueFlowMaxOperations;
       if (id === "ghidra.value_flow_max_inputs_per_operation")
@@ -63,8 +76,7 @@ it.each([
         return live.ghidraValueFlowMaxEdges;
       return live.ghidraDecompileMaxPayloadMiB;
     };
-    if (id !== "asar.max_listing_bytes")
-      expect(read).toThrow(ConfigurationError);
+    expect(read).toThrow(ConfigurationError);
   },
 );
 
@@ -79,7 +91,9 @@ it("keeps the caller's opt-in Ghidra checkpoint directory and leaves it disabled
   expect(
     defaults.ok && defaults.value.ghidraCheckpointDirectory,
   ).toBeUndefined();
-  expect(parseConfig({ REA_GHIDRA_CHECKPOINT_DIR: "relative" }).ok).toBe(false);
+  expect(parseEnvironment({ REA_GHIDRA_CHECKPOINT_DIR: "relative" }).ok).toBe(
+    false,
+  );
 });
 
 it.each([
@@ -88,10 +102,11 @@ it.each([
   ["REA_GHIDRA_LANGUAGE_ID", "x86:LE:64:default"],
   ["REA_GHIDRA_NATIVEAOT_JAR", "/tmp/extension.jar"],
   ["REA_GHIDRA_DISABLED_ANALYZERS", "Stack"],
+  ["REA_GHIDRA_ANALYZER_OPTIONS", '{"Stack":{"Create Local Variables":false}}'],
 ])(
   "refuses %s with checkpoints rather than silently dropping the selected input",
   (setting, value) => {
-    const result = parseConfig({
+    const result = parseEnvironment({
       REA_GHIDRA_CHECKPOINT_DIR: "/tmp/checkpoints",
       [setting]: value,
     });
@@ -165,6 +180,18 @@ describe("runtime configuration", () => {
       },
     ]);
   });
+  it("preserves a selected tools/list page budget for deferred startup", () => {
+    const selected = parseConfig({ REA_MCP_TOOLS_LIST_PAGE_BYTES: "524288" });
+    if (!selected.ok) throw selected.error;
+    expect(selected.value.mcpToolsListPageBudget).toMatchObject({
+      setting: "REA_MCP_TOOLS_LIST_PAGE_BYTES",
+      bytes: 524288,
+      source: "setting",
+    });
+    const empty = parseConfig({});
+    if (!empty.ok) throw empty.error;
+    expect(empty.value.mcpToolsListPageBudget).toBeUndefined();
+  });
   it("allows target-free startup and applies runtime defaults", () => {
     const empty = parseConfig({});
     expect(empty.ok).toBe(true);
@@ -206,7 +233,9 @@ describe("runtime configuration", () => {
       ok: true,
       value: { analysisProvider: "ida", idaMcpConfigPath: "/tmp/ida-mcp.json" },
     });
-    expect(parseConfig({ REA_IDA_MCP_CONFIG: "relative.json" }).ok).toBe(false);
+    expect(parseEnvironment({ REA_IDA_MCP_CONFIG: "relative.json" }).ok).toBe(
+      false,
+    );
     expect(parseConfig({ REA_ANALYSIS_PROVIDER: "ghidra" })).toMatchObject({
       ok: true,
       value: { analysisProvider: "ghidra" },
@@ -232,10 +261,10 @@ describe("runtime configuration", () => {
         ghidraJavaHome: "/usr/lib/jvm/jdk-21",
       },
     });
-    expect(parseConfig({ GHIDRA_INSTALL_DIR: "relative/ghidra" }).ok).toBe(
+    expect(parseEnvironment({ GHIDRA_INSTALL_DIR: "relative/ghidra" }).ok).toBe(
       false,
     );
-    expect(parseConfig({ JAVA_HOME: "relative/jdk" }).ok).toBe(false);
+    expect(parseEnvironment({ JAVA_HOME: "relative/jdk" }).ok).toBe(false);
   });
 
   it("parses an optional absolute BYO ilspycmd path", () => {
@@ -421,7 +450,7 @@ describe("configuration failure diagnostics", () => {
         ok: true,
         value: {
           hopperStartupTimeoutMs: Number(value),
-          ghidraStartupTimeoutMs: 330_000,
+          ghidraStartupTimeoutMs: DEFAULT_GHIDRA_STARTUP_TIMEOUT_MS,
         },
       });
     },
@@ -518,10 +547,11 @@ describe("configuration failure diagnostics", () => {
     ["GHIDRA_INSTALL_DIR", "./fixture"],
     ["JAVA_HOME", "./jdk"],
     ["REA_GHIDRA_NATIVEAOT_JAR", "./missing.jar"],
+    ["REA_IDA_MCP_CONFIG", "./ida-mcp.json"],
   ])(
     "names the rejected %s and its absolute-path constraint",
     (setting, value) => {
-      const result = parseConfig({ [setting]: value });
+      const result = parseEnvironment({ [setting]: value });
       expect(result.ok).toBe(false);
       if (result.ok) return;
       const projected = projectAnalysisError(result.error);
@@ -538,7 +568,6 @@ describe("configuration failure diagnostics", () => {
       });
       expect(projected.message).toMatch(/absolute/iu);
       expect(projected.remediation.action).toMatch(/correct/iu);
-      // The rejected value itself is not echoed.
       expect(JSON.stringify(projected)).not.toContain(value);
     },
   );
@@ -594,63 +623,7 @@ describe("JEB MCP timeout configuration", () => {
   );
 });
 
-describe("default Linux Hopper launcher", () => {
-  const home = "/fixture/home";
-  const withExecutables =
-    (paths: readonly string[]) =>
-    (path: string): boolean =>
-      paths.includes(path);
-
-  it.each([["/opt/hopper-v4/bin/hopper"], ["/usr/bin/hopper"]])(
-    "selects an existing system launcher %s",
-    (path) => {
-      expect(
-        defaultHopperLauncherPath("linux", home, withExecutables([path])),
-      ).toBe(path);
-    },
-  );
-
-  it("prefers REA-managed and user-local launchers over system paths", () => {
-    expect(
-      defaultHopperLauncherPath(
-        "linux",
-        home,
-        withExecutables([
-          "/opt/hopper/bin/Hopper",
-          "/opt/hopper-v4/bin/hopper",
-          "/usr/bin/hopper",
-        ]),
-      ),
-    ).toBe("/opt/hopper/bin/Hopper");
-    expect(
-      defaultHopperLauncherPath(
-        "linux",
-        home,
-        withExecutables([
-          `${home}/.local/share/rea/hopper/bin/Hopper`,
-          "/usr/bin/hopper",
-        ]),
-      ),
-    ).toBe(`${home}/.local/share/rea/hopper/bin/Hopper`);
-  });
-});
-
-describe("default macOS Hopper launcher", () => {
-  it("selects the system path before the installer user path", () => {
-    const home = "/fixture/home";
-    const system =
-      "/Applications/Hopper Disassembler.app/Contents/MacOS/hopper";
-    const user =
-      "/fixture/home/Applications/Hopper Disassembler.app/Contents/MacOS/hopper";
-    const executable = (path: string): boolean =>
-      path === system || path === user;
-
-    expect(defaultHopperLauncherPath("darwin", home, executable)).toBe(system);
-    expect(
-      defaultHopperLauncherPath("darwin", home, (path) => path === user),
-    ).toBe(user);
-  });
-
+describe("Hopper launcher configuration", () => {
   it("keeps an explicit launcher path unchanged", () => {
     const configured = "/custom/../Hopper launcher";
     const parsed = parseConfig({ HOPPER_LAUNCHER_PATH: configured });
@@ -658,6 +631,12 @@ describe("default macOS Hopper launcher", () => {
       ok: true,
       value: { hopperLauncherPath: configured },
     });
+  });
+
+  it("leaves an unset launcher to the Hopper provider's discovery", () => {
+    const parsed = parseConfig({});
+    if (!parsed.ok) throw parsed.error;
+    expect(parsed.value.hopperLauncherPath).toBeUndefined();
   });
 });
 

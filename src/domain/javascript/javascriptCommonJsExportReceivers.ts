@@ -1,3 +1,4 @@
+import { addToMapSet } from "../addToMapSet.js";
 import * as t from "@babel/types";
 
 import {
@@ -11,49 +12,26 @@ import {
   semanticResolutionBlocked,
   type JavaScriptSemanticAnalysisState,
 } from "./javascriptSemanticState.js";
-import { isUnmodifiedGlobalReference } from "./javascriptSemanticAmbientWrites.js";
+import { isUnmodifiedGlobalReference } from "./javascriptSemanticGlobalReference.js";
 import { traverseJavaScriptValueAstSteps } from "./javascriptSemanticTraversal.js";
-import { semanticPropertyPathKeyMatches } from "./javascriptSemanticPropertyPaths.js";
-import { createSemanticModuleInterop } from "./javascriptModuleInterop.js";
+import { semanticModuleInteropWithAmbientWrites } from "./javascriptModuleInterop.js";
+import {
+  ambientPathWriteSites,
+  bindingMemberEffectMayPrecede,
+} from "./javascriptSemanticEffectLog.js";
 import { evaluateSemanticExpression } from "./javascriptSemanticValues.js";
 import type { JavaScriptSemanticPropertyPath } from "./javascriptSemanticPropertyPaths.js";
 import { semanticProjectedSourcesAtRead } from "./javascriptSemanticProjectedSources.js";
 import {
   isUnshadowedGlobal,
   semanticBindingHasPriorValueWrite,
-  semanticEffectTiming,
 } from "./javascriptSemanticMutationInitializers.js";
 import { javaScriptRuntimeContext } from "./javascriptSourceParser.js";
 
-const exportInvocations = new WeakMap<
-  JavaScriptSemanticAnalysisState,
-  ReturnType<typeof createSemanticModuleInterop>
->();
-
-/** Share the intrinsic owner's positional and capture proofs across CJS consumers. */
 const commonJsExportInvocation = (
   node: t.CallExpression,
   state: JavaScriptSemanticAnalysisState,
-) => {
-  let interop = exportInvocations.get(state);
-  if (interop === undefined) {
-    interop = createSemanticModuleInterop(state);
-    for (const { node: write, path } of state.ambientWriteEffects)
-      if (write !== undefined && path[0] === "global")
-        interop.retainWrite(write, [
-          "intrinsic",
-          ...path
-            .slice(1)
-            .map((key) =>
-              typeof key === "string" || typeof key === "number"
-                ? String(key)
-                : null,
-            ),
-        ]);
-    exportInvocations.set(state, interop);
-  }
-  return interop.intrinsicInvocation(node);
-};
+) => semanticModuleInteropWithAmbientWrites(state).intrinsicInvocation(node);
 
 type ReceiverStatus = "connected" | "detached" | "uncertain";
 export interface CommonJsExportReceiverEffect {
@@ -61,7 +39,6 @@ export interface CommonJsExportReceiverEffect {
   readonly fields?: ReadonlyMap<string, ReceiverStatus>;
 }
 
-/** Publication is selected per field; one assign site can publish many fields. */
 export const commonJsExportApplicability = (
   effect: CommonJsExportReceiverEffect | undefined,
   name: string,
@@ -70,7 +47,6 @@ export const commonJsExportApplicability = (
     ? "detached"
     : (effect?.fields?.get(name) ?? effect?.receiver ?? "connected");
 
-/** A CommonJS export assignment or `Object.defineProperty` export call. */
 export type CommonJsExportSite = t.AssignmentExpression | t.CallExpression;
 
 interface CopiedOwnFields {
@@ -78,7 +54,6 @@ interface CopiedOwnFields {
   readonly complete: boolean;
 }
 
-/** Definite own fields survive aliases, but not a possible prior shape change. */
 const copiedOwnFields = (
   source: t.Node,
   state: JavaScriptSemanticAnalysisState,
@@ -92,29 +67,14 @@ const copiedOwnFields = (
     const node = unwrapJavaScriptExpression(pending.pop()!).node;
     if (seen.has(node)) continue;
     if (seen.size >= state.precision.alias_selections) {
-      state.valueResourceLimits.add("alias-selections");
+      state.observations.valueResourceLimits.add("alias-selections");
       return unknown;
     }
     seen.add(node);
     if (t.isIdentifier(node)) {
       const binding = resolveSemanticBindingState(state, node, node.name);
       if (binding === undefined) return unknown;
-      if (
-        binding.memberWrites.some(
-          (effect) =>
-            semanticEffectTiming(source, effect.node, state) !== "after",
-        ) ||
-        binding.escapedPaths.some(
-          (effect) =>
-            effect.node !== undefined &&
-            !(
-              (effect.node.start ?? -1) <= (source.start ?? -1) &&
-              (effect.node.end ?? -1) >= (source.end ?? -1)
-            ) &&
-            semanticEffectTiming(source, effect.node, state) !== "after",
-        )
-      )
-        return unknown;
+      if (bindingMemberEffectMayPrecede(state, binding, source)) return unknown;
       const selected = semanticProjectedSourcesAtRead(
         binding,
         node,
@@ -133,14 +93,12 @@ const copiedOwnFields = (
         seen.size + pending.length + selected.length >
         state.precision.alias_selections
       ) {
-        state.valueResourceLimits.add("alias-selections");
+        state.observations.valueResourceLimits.add("alias-selections");
         return unknown;
       }
       for (const value of selected) pending.push(value.node);
       continue;
     }
-    // A getter can remove a later own slot while Object.assign is copying.
-    // Its initial presence cannot prove an earlier source was overwritten.
     if (
       t.isObjectExpression(node) &&
       node.properties.some(
@@ -178,12 +136,12 @@ const copiedOwnFields = (
   return { definite: common ?? new Set(), complete };
 };
 
-/** A possible wrapper export remains a candidate when its host is unknown. */
 const isCommonJsExportReference = (
   node: t.Node,
   state: JavaScriptSemanticAnalysisState,
   name: string,
 ): boolean => {
+  node = unwrapJavaScriptExpression(node).node;
   const context = javaScriptRuntimeContext(state.program);
   if (context === "module") return false;
   if (isUnshadowedGlobal(node, state, name)) return true;
@@ -206,16 +164,20 @@ const isCommonJsExportReference = (
 const isCommonJsModuleExports = (
   node: t.Node,
   state: JavaScriptSemanticAnalysisState,
-): boolean =>
-  (t.isMemberExpression(node) || t.isOptionalMemberExpression(node)) &&
-  isCommonJsExportReference(node.object, state, "module") &&
-  semanticStaticPropertyKey(node.property, node.computed) === "exports";
+): boolean => {
+  node = unwrapJavaScriptExpression(node).node;
+  return (
+    (t.isMemberExpression(node) || t.isOptionalMemberExpression(node)) &&
+    isCommonJsExportReference(node.object, state, "module") &&
+    semanticStaticPropertyKey(node.property, node.computed) === "exports"
+  );
+};
 
-/** One syntax owner for CJS export names and their receiver identities. */
 export const commonJsExportName = (
   node: t.Node,
   state: JavaScriptSemanticAnalysisState,
 ): string | undefined => {
+  node = unwrapJavaScriptExpression(node).node;
   if (!t.isMemberExpression(node) && !t.isOptionalMemberExpression(node))
     return undefined;
   const key = semanticStaticPropertyKey(node.property, node.computed);
@@ -227,10 +189,6 @@ export const commonJsExportName = (
   return isCommonJsModuleExports(node, state) ? "default" : undefined;
 };
 
-/**
- * `Object.defineProperty(exports, key, descriptor)`, as tsc and Babel emit
- * for CommonJS re-exports, defines the same export as an assignment.
- */
 export const commonJsDefinedExport = (
   node: t.Node,
   state: JavaScriptSemanticAnalysisState,
@@ -272,7 +230,6 @@ export const commonJsDefinedExport = (
   };
 };
 
-/** Native Object.assign publishes source values only through a CJS receiver. */
 const commonJsAssignedExports = (
   node: t.Node,
   state: JavaScriptSemanticAnalysisState,
@@ -306,8 +263,6 @@ const commonJsAssignedExports = (
   return {
     receiver,
     sources: sources.map((source) => ({
-      // The invocation owner expands only proven argument positions. An
-      // unresolved spread is a sequence of sources, not one array source.
       value: t.isExpression(source) ? source : null,
       ...(t.isSpreadElement(source)
         ? { iterationSource: source.argument }
@@ -320,14 +275,11 @@ interface CommonJsRuntimeExportValue {
   readonly loaderAuthority?: "candidate";
   readonly exportedName: string;
   readonly value: t.Node | null;
-  /** Retained input to unresolved iteration; never a selected yielded value. */
   readonly iterationSource?: t.Node;
-  /** Own enumerable fields copied at this source, after later-source overwrites. */
   readonly projection?: JavaScriptSemanticPropertyPath;
   readonly ownEnumerable?: true;
 }
 
-/** Runtime values published by the CommonJS syntax owner, before receiver applicability. */
 const commonJsExportValues = (
   node: t.Node,
   state: JavaScriptSemanticAnalysisState,
@@ -369,8 +321,6 @@ const commonJsExportValues = (
           projection: [{ excludedKeys: [...overwritten] }],
           ownEnumerable: true,
         });
-      // Copy applicability belongs to the shared own-slot inventory. Unknown
-      // later fields cannot prove that an earlier native field was replaced.
       for (const field of fields.definite) overwritten.add(field);
     }
     return exported;
@@ -388,7 +338,6 @@ const commonJsExportValues = (
   ];
 };
 
-/** Preserve potential exports without asserting an unobserved CommonJS wrapper. */
 export const commonJsRuntimeExportValues = (
   node: t.Node,
   state: JavaScriptSemanticAnalysisState,
@@ -405,7 +354,6 @@ export const commonJsRuntimeExportValues = (
 type Identity = t.Node | null;
 type Execution = "ordered" | "conditional" | "deferred";
 
-/** Pattern evaluation follows the RHS, unlike Babel's child visit order. */
 const hasDestructuringEvaluationOrder = (node: t.Node): boolean => {
   const pattern = t.isAssignmentExpression(node)
     ? unwrapJavaScriptExpression(node.left).node
@@ -415,13 +363,6 @@ const hasDestructuringEvaluationOrder = (node: t.Node): boolean => {
   return t.isObjectPattern(pattern) || t.isArrayPattern(pattern);
 };
 
-/**
- * Capture receivers before their RHS, then compare with the final public
- * identity. Fresh allocations prove distinctness; explicit wrapper reads
- * preserve even opaque identities. Branches and deferred execution remain
- * uncertain, as do local aliases. Facts live for one analysis and the
- * cooperative traversal bounds work to the source tree size.
- */
 export function* indexCommonJsExportReceiversSteps(
   state: JavaScriptSemanticAnalysisState,
 ): Generator<
@@ -443,22 +384,14 @@ export function* indexCommonJsExportReceiversSteps(
   >();
   const execution: Execution[] = [];
   const publicCallWrites = new WeakSet<t.Node>();
-  // Consume the shared write owner's resolved aliases, intrinsic invocation
-  // and keyed mutator facts instead of reinterpreting call names here.
-  for (const { node, path } of state.ambientWriteEffects) {
-    if (
-      (t.isCallExpression(node) || t.isOptionalCallExpression(node)) &&
-      path[0] === "commonjs-module" &&
-      path.length <= 2 &&
-      (path.length === 1 ||
-        semanticPropertyPathKeyMatches(path[1] ?? null, "exports"))
-    )
+  for (const node of ambientPathWriteSites(state, [
+    "commonjs-module",
+    "exports",
+  ]))
+    if (t.isCallExpression(node) || t.isOptionalCallExpression(node))
       publicCallWrites.add(node);
-  }
   const valueOf = (node: t.Node): Identity => {
     const value = unwrapJavaScriptExpression(node).node;
-    // An opaque result may alias another object, but reading the current
-    // module.exports and explicitly reconnecting exports preserves that result.
     return values.has(value) ? (values.get(value) ?? null) : value;
   };
 
@@ -474,7 +407,6 @@ export function* indexCommonJsExportReceiversSteps(
     const moduleWrite = isCommonJsExportReference(target, state, "module");
     if (!publicWrite && !exportsWrite && !moduleWrite) return;
     if (mode === "deferred") {
-      // A source offset cannot order an invocation against module completion.
       deferredReplacement = true;
       return;
     }
@@ -522,10 +454,10 @@ export function* indexCommonJsExportReceiversSteps(
           commonJsExportName(node.left, state) !== undefined &&
           !isCommonJsModuleExports(node.left, state)
         ) {
+          const left = unwrapJavaScriptExpression(node.left).node;
           const receiver =
-            t.isMemberExpression(node.left) ||
-            t.isOptionalMemberExpression(node.left)
-              ? node.left.object
+            t.isMemberExpression(left) || t.isOptionalMemberExpression(left)
+              ? left.object
               : null;
           captures.set(
             node,
@@ -546,9 +478,7 @@ export function* indexCommonJsExportReceiversSteps(
           )
             ? exportsIdentity
             : publicIdentity;
-          const names = describedFields.get(receiver) ?? new Set<string>();
-          names.add(descriptor.exportedName);
-          describedFields.set(receiver, names);
+          addToMapSet(describedFields, receiver, descriptor.exportedName);
         }
         const defined = descriptor ?? commonJsAssignedExports(node, state);
         if (defined !== undefined && t.isCallExpression(node))
@@ -594,16 +524,17 @@ export function* indexCommonJsExportReceiversSteps(
           t.isUpdateExpression(node) ||
           t.isUnaryExpression(node, { operator: "delete" })
         ) {
+          const argument = unwrapJavaScriptExpression(node.argument).node;
           if (t.isUnaryExpression(node, { operator: "delete" })) {
-            const name = commonJsExportName(node.argument, state);
+            const name = commonJsExportName(argument, state);
             if (
               name !== undefined &&
-              !isCommonJsModuleExports(node.argument, state) &&
-              (t.isMemberExpression(node.argument) ||
-                t.isOptionalMemberExpression(node.argument))
+              !isCommonJsModuleExports(argument, state) &&
+              (t.isMemberExpression(argument) ||
+                t.isOptionalMemberExpression(argument))
             ) {
               const receiver = isCommonJsExportReference(
-                node.argument.object,
+                argument.object,
                 state,
                 "exports",
               )
@@ -617,7 +548,7 @@ export function* indexCommonJsExportReceiversSteps(
               deletions.set(receiver, fields);
             }
           }
-          write(node.argument, null, mode);
+          write(argument, null, mode);
         } else if (isCommonJsExportReference(node, state, "exports")) {
           values.set(node, exportsIdentity);
         } else if (isCommonJsModuleExports(node, state)) {
@@ -664,8 +595,6 @@ export function* indexCommonJsExportReceiversSteps(
             (deletion.node.start ?? -1) > (node.start ?? -1)),
       );
       if (removed.length === 0) continue;
-      // An ordinary publication creates configurable data slots. Descriptor
-      // definitions do not establish deletion success without their flags.
       const configurable =
         (t.isAssignmentExpression(node) ||
           commonJsAssignedExports(node, state) !== undefined) &&

@@ -1,7 +1,8 @@
-import { clientConfigurationRecordSchema } from "./ClientConfigurationDocument.js";
+import { ConfigurationError } from "../domain/configurationErrors.js";
+import { err, ok, type Result } from "../domain/result.js";
+import { clientConfigurationRecordSchema } from "./ClientConfigurationValues.js";
 import type { ClientRegistrationProfile } from "./ClientRegistrationProfile.js";
 
-/** Native source placement is selected by the registration's connection profile. */
 export const clientRegistrationSource = (
   value: unknown,
   profile: ClientRegistrationProfile | undefined,
@@ -21,4 +22,26 @@ export const clientRegistrationSource = (
       return { source: parsed.data, connection: transport.data, nested: true };
   }
   return { source: parsed.data, connection: parsed.data, nested: false };
+};
+
+export const gooseEnvironmentField = (
+  connection: Record<string, unknown> | undefined,
+): Result<"env" | "envs", ConfigurationError> => {
+  if (connection === undefined || !Object.hasOwn(connection, "env"))
+    return ok("envs");
+  if (Object.hasOwn(connection, "envs"))
+    return err(
+      new ConfigurationError(
+        "Goose environment is ambiguous: keep only envs or its env alias, not both.",
+        {
+          settings: [
+            {
+              setting: "envs",
+              constraint: "env and envs declare the same native field",
+            },
+          ],
+        },
+      ),
+    );
+  return ok("env");
 };

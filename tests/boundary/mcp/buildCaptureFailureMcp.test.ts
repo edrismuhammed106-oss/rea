@@ -4,8 +4,9 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { z } from "zod";
 
-import { AnalysisCleanupLease } from "../../../src/artifacts/AnalysisCleanupLease.js";
+import { AnalysisCleanupLease } from "../../../src/resources/AnalysisCleanupLease.js";
 import { captureDesktopApplication } from "../../../src/application/desktop/DesktopApplicationCapture.js";
+import { createDesktopCaptureProvider } from "../../../src/desktop/DesktopCaptureProvider.js";
 import {
   projectFailure,
   publishedCaptureCleanup,
@@ -22,10 +23,10 @@ import {
   buildCaptureFakes as fakes,
 } from "../../fixtures/buildCaptureFakes.js";
 import {
-  callOk,
   expectNoToken,
   startBuildComputer,
 } from "../../fixtures/buildComputerMcp.js";
+import { callOk } from "../../support/mcp/toolResult.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 
@@ -34,13 +35,11 @@ const reportedSchema = z.looseObject({
   remediation: z.object({ action: z.string() }),
 });
 
-/** What `rea capture-desktop-application --json` prints for a capture that failed this way. */
 const printedFailure = (error: AnalysisError) => ({
   error: "Desktop capture failed",
   ...projectAnalysisError(error),
 });
 
-/** A file holding a failure the capture prints, and the failure. */
 const failureFile = async (failure: unknown) => {
   const path = join(await createTestTempDirectory("build-failure-"), "out");
   await writeFile(path, JSON.stringify(failure, null, 2));
@@ -60,7 +59,6 @@ it("leads with the app's exit code and the end of its stderr when the app exits 
   });
   const recorded = capture();
   const cause = "[error] notes: Unable to find an appropriate java runtime.";
-  // More stderr than a message keeps, and the computer's control token near its end.
   const stderr = `${"[warning] notes: probing a runtime\n".repeat(200)}[warning] notes: AGENTENV_CONTROL_TOKEN=${computer.token} is not for apps\n${cause}\n`;
   await cp(
     await writeCaptureFolder({
@@ -97,7 +95,6 @@ it("leads with the app's exit code and the end of its stderr when the app exits 
   expect(error.message).toContain(cause);
   expect(error.message.length).toBeLessThan(1500);
   expect(error.remediation.action).not.toContain(cause);
-  // The capture's own record stays structured beside the message.
   expect(error.details?.diagnostics).toMatchObject({
     application: { argv: recorded.application.argv },
     session: {
@@ -108,14 +105,12 @@ it("leads with the app's exit code and the end of its stderr when the app exits 
     },
   });
   expectNoToken(computer, error);
-  // The capture ended with the app, so none is left running.
   expect(
     (await call(client, "stop_build_capture", { computer_id: id })).error.code,
   ).toBe("invalid_request");
 });
 
 it("reports a capture that fails before the app's window opens with its own message and remediation", async () => {
-  // What the capture prints when it refuses its host, as the CLI does.
   const refused = await captureDesktopApplication(
     {
       desktopEntry: "org.example.notes",
@@ -134,6 +129,7 @@ it("reports a capture that fails before the app's window opens with its own mess
       platform: "darwin",
       environment: {},
       callerDirectory: "/",
+      desktop: createDesktopCaptureProvider(),
       nextRequest: () => undefined,
       report: async () => {},
     },
@@ -168,7 +164,6 @@ it("reports a checkpoint the capture failed to write with the failure it printed
   expect(marked.error.details?.diagnostics).toEqual({
     command_failure: printed,
   });
-  // The stop reads the same output the same way.
   const stopped = await call(client, "stop_build_capture", { computer_id: id });
   expect(stopped.error.message).toContain(failure.message);
   expect(stopped.error.details?.diagnostics).toEqual({
@@ -206,7 +201,6 @@ it("keeps a capture's incomplete cleanup and its targets when it reports one", a
     computer_id: id,
   });
   expect(error.remediation.action).toBe(failure.remediation.action);
-  // The remediation's "listed" run token is listed.
   expect(error.details?.resources).toEqual(
     expect.arrayContaining([runToken, "pid:42"]),
   );

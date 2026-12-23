@@ -1,34 +1,37 @@
 import { readdir } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 
-import { ArtifactReaderFailure } from "../../artifacts/ArtifactReader.js";
 import {
-  artifactFileCancellationCause,
+  ArtifactReaderFailure,
+  artifactFileCancellationError,
   bindArtifactFileCleanup,
-} from "../../artifacts/ArtifactFileOperation.js";
+} from "../../resources/index.js";
 import { AnalysisError } from "../../domain/analysisErrorBase.js";
 import { analysisErrorWithCancellation } from "../../domain/analysisErrorCancellation.js";
 import {
-  AnalysisCancelledError,
   AnalysisCapabilityUnavailableError,
-  AnalysisInputError,
+  type AnalysisInputError,
+  cancelledBy,
+  carriedReason,
 } from "../../domain/analysisErrorCore.js";
 import { ProviderAdapterError } from "../../domain/providerAdapterError.js";
+import { invalidAnalysisInputValue } from "../../domain/inputIssueProjection.js";
 import { describeValidationFailure } from "../../domain/validationFailure.js";
 import { regularFileCancellation } from "../../filesystem/OwnedRegularFile.js";
 import {
   bindRegularFileCleanup,
   RetainedRegularFileCleanupFailure,
-} from "../RegularFileRead.js";
-import type { LinuxApplicationRefusal } from "../../desktop/LinuxApplicationInventory.js";
-import { resolveProgram } from "../../desktop/ProgramLookup.js";
-import type { ObservedWindow } from "../../desktop/X11WindowObserver.js";
+} from "../../process/RegularFileRead.js";
+import type {
+  DesktopCaptureProvider,
+  LinuxApplicationRefusal,
+  ObservedWindow,
+} from "../../ports/DesktopApplicationSession.js";
 import type { OutputRefusal } from "./DesktopCaptureOutput.js";
 import { processInspectionCancellationError } from "../../providers/OwnedCommandCleanup.js";
 
 export const DESKTOP_OPERATION = "capture_desktop_application";
 
-/** Provider identity for desktop application capture Evidence. */
 export const DESKTOP_PROVIDER = {
   id: "rea-desktop",
   name: "REA desktop application capture",
@@ -40,13 +43,11 @@ const inputError = (
   path: readonly string[],
   remediationAction: string,
 ) =>
-  new AnalysisInputError(
-    DESKTOP_OPERATION,
-    { userMessage, remediationAction, conformsToInputContract: true },
-    [{ path, reason: "invalid_value", message: userMessage }],
-  );
+  invalidAnalysisInputValue(DESKTOP_OPERATION, path, userMessage, {
+    remediationAction,
+    conformsToInputContract: true,
+  });
 
-/** The host cannot run or observe a desktop capture. */
 export const unavailable = (
   reason: string,
   userMessage: string,
@@ -59,7 +60,6 @@ export const unavailable = (
     { userMessage, remediationAction },
   );
 
-/** Explain why the named application cannot be launched. */
 export const applicationRefusal = (
   refusal: LinuxApplicationRefusal,
 ): AnalysisInputError => {
@@ -97,7 +97,6 @@ export const applicationRefusal = (
   }
 };
 
-/** Refuse to start beside windows the application already has open. */
 export const alreadyOpen = (
   launchedBy: "desktop_entry" | "executable",
   running: readonly ObservedWindow[],
@@ -113,7 +112,6 @@ export const alreadyOpen = (
   );
 };
 
-/** The window list could not be read, so an open instance cannot be ruled out. */
 export const windowsUnreadable = () =>
   unavailable(
     "display_unreadable",
@@ -121,7 +119,6 @@ export const windowsUnreadable = () =>
     "Check that DISPLAY names the running X11 session and that this user may connect to it (XAUTHORITY), then retry.",
   );
 
-/** The window manager does not list client windows, so none can be observed. */
 export const clientListMissing = () =>
   unavailable(
     "window_manager_unsupported",
@@ -129,7 +126,6 @@ export const clientListMissing = () =>
     "Run the capture in a desktop session whose window manager supports EWMH, such as xfwm4, Mutter, KWin or Openbox.",
   );
 
-/** Explain why the output folder cannot hold a private capture. */
 export const outputRefusal = (
   output: string,
   refusal: OutputRefusal,
@@ -146,7 +142,6 @@ export const outputRefusal = (
   );
 };
 
-/** Refuse hosts and requests the capture cannot serve, before any side effect. */
 export const checkDesktopCaptureHost = async (
   request: {
     readonly desktopEntry: string | undefined;
@@ -156,6 +151,7 @@ export const checkDesktopCaptureHost = async (
   host: {
     readonly platform: NodeJS.Platform;
     readonly environment: NodeJS.ProcessEnv;
+    readonly desktop: Pick<DesktopCaptureProvider, "resolveProgram">;
   },
 ) => {
   if (host.platform !== "linux")
@@ -173,7 +169,11 @@ export const checkDesktopCaptureHost = async (
     );
   const xprop = host.environment.REA_XPROP_COMMAND ?? "xprop";
   if (
-    (await resolveProgram(xprop, host.environment, process.cwd())) === undefined
+    (await host.desktop.resolveProgram(
+      xprop,
+      host.environment,
+      process.cwd(),
+    )) === undefined
   )
     throw unavailable(
       "executable_missing",
@@ -206,7 +206,6 @@ export const checkDesktopCaptureHost = async (
   return { display, xprop, home };
 };
 
-/** Keep typed failures, report cancellation, and wrap anything else for one desktop operation. */
 export const desktopOperationFailure = (
   cause: unknown,
   signal: AbortSignal | undefined,
@@ -229,9 +228,7 @@ export const desktopOperationFailure = (
         ? cause.outcome.cause
         : cancellation === undefined
           ? undefined
-          : new AnalysisCancelledError(operation, {
-              cause: cancellation.reason,
-            });
+          : cancelledBy(operation, carriedReason(cancellation.reason));
     const error = new ProviderAdapterError(DESKTOP_PROVIDER.id, operation, {
       cause,
       ...(primary === undefined ? {} : { cleanupPrimary: primary }),
@@ -243,17 +240,13 @@ export const desktopOperationFailure = (
     });
     bindRegularFileCleanup(cause, error);
     failure = error;
-  }
-  // A resource that could not be released stays reported, with its owner.
-  else if (
+  } else if (
     cause instanceof ArtifactReaderFailure &&
     cause.cleanup !== undefined
   ) {
     const primary =
       cause.reason === "cancelled"
-        ? new AnalysisCancelledError(operation, {
-            cause: artifactFileCancellationCause(cause),
-          })
+        ? artifactFileCancellationError(operation, cause)
         : undefined;
     const error = new ProviderAdapterError(DESKTOP_PROVIDER.id, operation, {
       cause,
@@ -268,9 +261,7 @@ export const desktopOperationFailure = (
     cause instanceof ArtifactReaderFailure &&
     cause.reason === "cancelled"
   ) {
-    failure = new AnalysisCancelledError(operation, {
-      cause: artifactFileCancellationCause(cause),
-    });
+    failure = artifactFileCancellationError(operation, cause);
   } else
     failure = new ProviderAdapterError(DESKTOP_PROVIDER.id, operation, {
       cause,
@@ -278,9 +269,6 @@ export const desktopOperationFailure = (
       userMessage: `${label} could not complete: ${describeValidationFailure(cause)}`,
     });
   return signal?.aborted === true
-    ? analysisErrorWithCancellation(
-        failure,
-        new AnalysisCancelledError(operation, { cause: signal.reason }),
-      )
+    ? analysisErrorWithCancellation(failure, cancelledBy(operation, signal))
     : failure;
 };

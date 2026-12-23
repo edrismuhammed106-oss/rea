@@ -1,8 +1,9 @@
+import { addAbortListener } from "node:events";
 import type {
   AnalysisExecution,
   AnalysisOperation,
   AnalysisOperationPort,
-} from "./AnalysisProvider.js";
+} from "../ports/AnalysisProvider.js";
 import type { AnalysisError } from "../domain/analysisErrorBase.js";
 import {
   AnalysisCancelledError,
@@ -10,6 +11,8 @@ import {
   AnalysisInputError,
   AnalysisOutputError,
   AnalysisResourceConstraintError,
+  cancelledBy,
+  carriedReason,
 } from "../domain/analysisErrorCore.js";
 import {
   omitUnretainedEvidenceFromError,
@@ -17,7 +20,7 @@ import {
   unretainedEvidenceCandidates,
   type AnalysisErrorProjection,
 } from "../domain/analysisErrorProjection.js";
-import { analysisErrorWithCleanupFailure } from "../domain/analysisErrorCleanup.js";
+import { analysisErrorWithCleanupDependencies } from "../domain/analysisErrorCleanup.js";
 import { analysisErrorWithCancellation } from "../domain/analysisErrorCancellation.js";
 import { EvidenceIntegrityError } from "../domain/evidenceErrors.js";
 import type { JsonValue } from "../domain/jsonValue.js";
@@ -47,7 +50,6 @@ type AddressContext = {
   readonly bookmarks: Facet;
 };
 
-/** Facets inspected after an explicit or provider-resolved document is known. */
 export const ADDRESS_CONTEXT_FACET_OPERATIONS = [
   "address_name",
   "resolve_containing_procedure",
@@ -69,18 +71,13 @@ const executionOptions = (
 ): { readonly signal?: AbortSignal } =>
   signal === undefined ? {} : { signal };
 
-/** Compose the provider's volatile selection state into one coherent query. */
 export const getNavigationContext = async (
   analysis: AnalysisOperationPort,
   input: { readonly document?: string | undefined },
   signal?: AbortSignal,
 ): Promise<Result<JsonValue, AnalysisError>> => {
   if (signal?.aborted)
-    return err(
-      new AnalysisCancelledError("get_navigation_context", {
-        cause: signal.reason,
-      }),
-    );
+    return err(cancelledBy("get_navigation_context", signal));
   const document =
     input.document ??
     (await analysis.execute("current_document", {}, executionOptions(signal)));
@@ -95,11 +92,7 @@ export const getNavigationContext = async (
       ),
     );
   if (signal?.aborted)
-    return err(
-      new AnalysisCancelledError("get_navigation_context", {
-        cause: signal.reason,
-      }),
-    );
+    return err(cancelledBy("get_navigation_context", signal));
   const documentArgs = parameters(documentName);
   const address = await analysis.execute(
     "current_address",
@@ -112,11 +105,7 @@ export const getNavigationContext = async (
       new AnalysisOutputError("current_address", "expected an address string"),
     );
   if (signal?.aborted)
-    return err(
-      new AnalysisCancelledError("get_navigation_context", {
-        cause: signal.reason,
-      }),
-    );
+    return err(cancelledBy("get_navigation_context", signal));
   const procedure = await analysis.execute(
     "resolve_containing_procedure",
     parameters(documentName, address.value.result),
@@ -126,11 +115,7 @@ export const getNavigationContext = async (
   const resolution = parseContainingProcedureResolution(procedure.value.result);
   if (!resolution.ok) return resolution;
   if (signal?.aborted)
-    return err(
-      new AnalysisCancelledError("get_navigation_context", {
-        cause: signal.reason,
-      }),
-    );
+    return err(cancelledBy("get_navigation_context", signal));
   return ok({
     document: documentName,
     address: address.value.result,
@@ -138,7 +123,6 @@ export const getNavigationContext = async (
   });
 };
 
-/** Preserve other facets and smaller partials if unretained Evidence cannot fit. */
 export function* omitContextEvidenceForDelivery(
   context: AddressContext,
   limit: {
@@ -188,7 +172,6 @@ export function* omitContextEvidenceForDelivery(
   }
 }
 
-/** Inspect bounded provider-neutral facets at one explicit reproducible address. */
 export const inspectAddressContext = async (
   analysis: AnalysisOperationPort,
   input: { readonly address: string; readonly document?: string | undefined },
@@ -204,19 +187,17 @@ export const inspectAddressContext = async (
   const operations = ADDRESS_CONTEXT_FACET_OPERATIONS;
   const completed: Result<AnalysisExecution, AnalysisError>[] = [];
   if (signal?.aborted === true)
-    return err(
-      new AnalysisCancelledError("inspect_address_context", {
-        cause: signal.reason,
-      }),
-    );
+    return err(cancelledBy("inspect_address_context", signal));
   let signalCancellation: AnalysisCancelledError | undefined;
   const cancelled = () => {
-    signalCancellation = new AnalysisCancelledError("inspect_address_context", {
-      cause: signal?.reason,
-    });
+    signalCancellation = cancelledBy(
+      "inspect_address_context",
+      carriedReason(signal?.reason),
+    );
     completed.push(err(signalCancellation));
   };
-  signal?.addEventListener("abort", cancelled, { once: true });
+  const subscription =
+    signal === undefined ? undefined : addAbortListener(signal, cancelled);
   let results: Result<AnalysisExecution, AnalysisError>[];
   try {
     results = await Promise.all(
@@ -231,7 +212,7 @@ export const inspectAddressContext = async (
       }),
     );
   } finally {
-    signal?.removeEventListener("abort", cancelled);
+    subscription?.[Symbol.dispose]();
   }
   const fatal = contextFailure(completed, signalCancellation);
   if (fatal !== undefined) return err(fatal);
@@ -350,7 +331,6 @@ const isRequestLevelFailure = (error: AnalysisError): boolean =>
     !(error instanceof AnalysisResourceConstraintError) &&
     !(error instanceof EvidenceIntegrityError));
 
-/** Wait for all facets and retain every unresolved cleanup owner. */
 const contextFailure = (
   results: readonly Result<AnalysisExecution, AnalysisError>[],
   signalCancellation?: AnalysisCancelledError,
@@ -358,9 +338,6 @@ const contextFailure = (
   const failures = [
     ...new Set(results.flatMap((result) => (result.ok ? [] : [result.error]))),
   ];
-  // A provider's cancellation for this exact signal carries its own diagnostic
-  // and cleanup facts. Attribute that returned error to the abort event rather
-  // than replacing it with our generic observation of the same signal.
   const marker =
     signalCancellation === undefined
       ? -1
@@ -388,11 +365,11 @@ const contextFailure = (
       combined = analysisErrorWithCancellation(combined, failure);
     if (failure.cleanupIncomplete) {
       const previous = combined;
-      combined = analysisErrorWithCleanupFailure(
+      combined = analysisErrorWithCleanupDependencies(
         previous,
         failure,
         "inspect_address_context",
-      ).bindCleanupDependencies([previous, failure]);
+      );
     } else if (
       !(failure instanceof AnalysisCancelledError) &&
       (isRequestLevelFailure(failure) ||

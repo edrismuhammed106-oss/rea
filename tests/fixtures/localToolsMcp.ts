@@ -1,3 +1,4 @@
+import { lazyCanonicalToolDefinition } from "./canonicalOutputSchema.js";
 import {
   Client,
   type CallToolRequestOptions,
@@ -9,10 +10,22 @@ import {
 } from "@modelcontextprotocol/client/stdio";
 import { closeVerifierResources } from "../../scripts/lib/verifier-cleanup.mjs";
 import { fileURLToPath } from "node:url";
-import { expect, onTestFinished } from "vitest";
+import { afterAll, beforeAll, expect, onTestFinished } from "vitest";
 import { createMcpSchemaValidation } from "./mcpSchemaValidation.js";
+import { createSharedMcpSession } from "../support/mcp/sharedMcpSession.js";
+import {
+  applyCompleteEvidenceByDefault,
+  type TestDelivery,
+} from "../support/completeEvidenceByDefault.js";
+import {
+  createTestWorkspace,
+  removeTestWorkspace,
+} from "../support/workspace/workspaceFixture.js";
+import {
+  childHomeEnvironment,
+  selectsChildHome,
+} from "../support/cli/childHome.js";
 
-/** Default to native tools while preserving explicit caller configuration. */
 export const localToolsMcpEnvironment = (
   environment: Readonly<Record<string, string>> = {},
 ): Record<string, string> => ({
@@ -23,13 +36,16 @@ export const localToolsMcpEnvironment = (
   ...environment,
 });
 
-/** Start the built production server without configuring deep binary providers. */
 export async function connectLocalToolsMcp(
   environment: Readonly<Record<string, string>> = {},
   registerCleanup: (cleanup: () => Promise<void>) => void = onTestFinished,
   transportOptions: Readonly<Pick<StdioServerParameters, "maxBufferSize">> = {},
   jsonSchemaValidator?: NonNullable<ClientOptions["jsonSchemaValidator"]>,
+  delivery: TestDelivery = "completeEvidenceByDefault",
 ) {
+  const ownedHome = selectsChildHome(environment)
+    ? undefined
+    : await createTestWorkspace("rea-mcp-home-");
   const transport = new StdioClientTransport({
     ...transportOptions,
     command: process.execPath,
@@ -37,13 +53,19 @@ export async function connectLocalToolsMcp(
       fileURLToPath(new URL("../../scripts/rea.mjs", import.meta.url)),
       "mcp",
     ],
-    env: localToolsMcpEnvironment(environment),
+    env: localToolsMcpEnvironment({
+      ...(ownedHome === undefined ? {} : childHomeEnvironment(ownedHome.root)),
+      ...environment,
+    }),
     stderr: "pipe",
   });
   const validation = createMcpSchemaValidation();
-  const client = new Client(
-    { name: "local-tools-e2e", version: "1" },
-    { jsonSchemaValidator: jsonSchemaValidator ?? validation },
+  const client = applyCompleteEvidenceByDefault(
+    new Client(
+      { name: "local-tools-e2e", version: "1" },
+      { jsonSchemaValidator: jsonSchemaValidator ?? validation },
+    ),
+    delivery,
   );
   registerCleanup(async () => {
     await closeVerifierResources([
@@ -51,18 +73,19 @@ export async function connectLocalToolsMcp(
       () => transport.close(),
       () => validation.clear(),
     ]);
+    if (ownedHome !== undefined) await removeTestWorkspace(ownedHome.root);
   });
   await client.connect(transport);
   const tools = (await client.listTools()).tools;
-  // Catalog dialect/reference validity belongs to toolSchemaValidity and the
-  // compact-profile catalog tests. SDK callTool validates each successful reply.
-  const definitions = new Map(tools.map((tool) => [tool.name, tool]));
+  const definitions = new Map(
+    tools.map((tool) => [tool.name, lazyCanonicalToolDefinition(tool)]),
+  );
   const call = async (
     name: string,
     arguments_: Record<string, unknown>,
     options?: Pick<CallToolRequestOptions, "signal" | "onprogress">,
   ) => {
-    const definition = definitions.get(name);
+    const definition = definitions.get(name)?.();
     const response = await client.callTool(
       { name, arguments: arguments_ },
       {
@@ -70,12 +93,10 @@ export async function connectLocalToolsMcp(
         ...(definition === undefined ? {} : { toolDefinition: definition }),
       },
     );
-    // The SDK skips error payloads. A caller-supplied validator also retains
-    // the fixture's independent advertised-schema assertion.
     if (
       (response.isError === true || jsonSchemaValidator !== undefined) &&
       response.structuredContent !== undefined &&
-      definition?.outputSchema !== undefined
+      definition !== undefined
     ) {
       expect(
         validation.assertions.validate(
@@ -89,3 +110,46 @@ export async function connectLocalToolsMcp(
   };
   return { client, call };
 }
+
+export const lazyLocalToolsMcp = (
+  environment: Readonly<Record<string, string>> = {},
+): (() => Promise<Awaited<ReturnType<typeof connectLocalToolsMcp>>>) => {
+  const { session, close } = createSharedMcpSession(
+    async (registerCleanup, isClosed) => {
+      if (isClosed()) throw new Error("Shared MCP session is closed");
+      return connectLocalToolsMcp(environment, registerCleanup);
+    },
+  );
+  afterAll(() => close());
+  return () => session.call();
+};
+
+export const fileLocalToolsMcp = (
+  environment: Readonly<Record<string, string>> = {},
+) => {
+  let connected: Awaited<ReturnType<typeof connectLocalToolsMcp>> | undefined;
+  const cleanups: Array<() => Promise<void>> = [];
+  beforeAll(async () => {
+    connected = await connectLocalToolsMcp(environment, (cleanup) => {
+      cleanups.push(cleanup);
+    });
+  });
+  afterAll(async () => {
+    for (let cleanup = cleanups.at(-1); cleanup; cleanup = cleanups.at(-1)) {
+      await cleanup();
+      cleanups.pop();
+    }
+  });
+  return {
+    get client() {
+      if (connected === undefined)
+        throw new Error("The file's MCP client is not connected");
+      return connected.client;
+    },
+    get call() {
+      if (connected === undefined)
+        throw new Error("The file's MCP client is not connected");
+      return connected.call;
+    },
+  };
+};

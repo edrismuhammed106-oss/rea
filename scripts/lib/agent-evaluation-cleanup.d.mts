@@ -1,7 +1,8 @@
-/** Remove copied authentication independently; retain ordinary files until commands release. */
+import type { VerifierFixture } from "./verifier-fixture.mjs";
+
 export function closeAgentEvaluation(options: {
+  readonly fixture: VerifierFixture;
   readonly commands: { close(): Promise<void> };
   readonly authPath: string;
-  readonly evaluationRoot: string;
   readonly keepFixtures: boolean;
 }): Promise<void>;

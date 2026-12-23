@@ -1,24 +1,18 @@
 import { SdkError, SdkErrorCode } from "@modelcontextprotocol/client";
+import type { AnalysisError } from "../domain/analysisErrorBase.js";
 import {
-  AnalysisCancelledError,
   AnalysisTimeoutError,
+  cancelledBy,
 } from "../domain/analysisErrorCore.js";
 import { analysisSettingLimit } from "../domain/analysisSettingDefinitions.js";
 import { currentAnalysisOperationSnapshot } from "../domain/analysisOperationSnapshot.js";
 import { DEFAULT_JEB_MCP_TIMEOUT_MS } from "../domain/analysisResourceLimits.js";
 import { ProviderStartupDeadline } from "../process/ProviderDeadline.js";
 
-/** Which JEB MCP phase consumed `REA_JEB_MCP_TIMEOUT_MS`. */
 export type JebMcpDeadlinePhase = "discovery" | "tools/call";
 
-/** Where the JEB deadline in force was selected. */
 export type JebMcpTimeoutSource = "default" | "setting" | "runtime";
 
-/**
- * Runtime override, then the launch setting, then the built-in default.
- * An invalid launch value is omitted by the caller so this can still select
- * the override.
- */
 export const selectedJebMcpTimeout = (
   launchMs: number | undefined,
 ): { readonly ms: number; readonly source: JebMcpTimeoutSource } => {
@@ -29,7 +23,6 @@ export const selectedJebMcpTimeout = (
   return { ms: DEFAULT_JEB_MCP_TIMEOUT_MS, source: "default" };
 };
 
-/** Name the deadline that both JEB phases share. */
 export const jebMcpTimeoutGuidance = (
   phase: JebMcpDeadlinePhase,
   timeoutMs: number,
@@ -43,7 +36,8 @@ export const jebMcpTimeoutGuidance = (
   };
 };
 
-/** SDK 2.3.1 preserves an SdkError abort reason by identity. */
+export type JebMcpCancellation = "caller" | "owner";
+
 export class JebMcpDeadline {
   readonly #deadline: ProviderStartupDeadline;
   readonly #controller = new AbortController();
@@ -51,15 +45,40 @@ export class JebMcpDeadline {
     SdkErrorCode.RequestTimeout,
     "JEB MCP interrupted",
   );
-  readonly #onAbort = (): void => this.#controller.abort(this.#interruption);
+  readonly #caller: AbortSignal | undefined;
+  #reported: AnalysisError | undefined;
+  #cancelledBy: JebMcpCancellation | undefined;
+  readonly #onAbort = (): void => {
+    if (this.#deadline.interruption === "timeout")
+      this.#reported = this.#timeout(this.#deadline.signal.reason);
+    else {
+      this.#cancelledBy = this.#caller?.aborted === true ? "caller" : "owner";
+      this.#reported = cancelledBy(this.operation, this.#deadline.signal);
+    }
+    this.#controller.abort(this.#interruption);
+  };
+
+  readonly timeoutMs: number;
+  readonly source: JebMcpTimeoutSource;
 
   constructor(
-    readonly timeoutMs: number,
-    signal?: AbortSignal,
-    readonly phase: JebMcpDeadlinePhase = "tools/call",
-    readonly source: JebMcpTimeoutSource = "default",
+    selected: ReturnType<typeof selectedJebMcpTimeout>,
+    readonly phase: JebMcpDeadlinePhase,
+    readonly operation: string,
+    signals: {
+      readonly caller?: AbortSignal | undefined;
+      readonly owner: AbortSignal;
+    },
   ) {
-    this.#deadline = new ProviderStartupDeadline(timeoutMs, signal);
+    this.timeoutMs = selected.ms;
+    this.source = selected.source;
+    this.#caller = signals.caller;
+    this.#deadline = new ProviderStartupDeadline(
+      selected.ms,
+      signals.caller === undefined
+        ? signals.owner
+        : AbortSignal.any([signals.caller, signals.owner]),
+    );
     if (this.#deadline.signal.aborted) this.#onAbort();
     else
       this.#deadline.signal.addEventListener("abort", this.#onAbort, {
@@ -73,25 +92,22 @@ export class JebMcpDeadline {
   remainingMs(): number {
     return this.#deadline.remainingMs();
   }
+  get cancelledBy(): JebMcpCancellation | undefined {
+    return this.#cancelledBy;
+  }
 
-  /** Classify only the rejection produced by this deadline's exact abort. */
-  failure(operation: string, cause: unknown): unknown {
-    if (cause === this.#interruption) {
-      return this.#deadline.interruption === "timeout"
-        ? new AnalysisTimeoutError(operation, this.timeoutMs, {
-            cause: this.#deadline.signal.reason,
-            ...jebMcpTimeoutGuidance(this.phase, this.timeoutMs, this.source),
-          })
-        : new AnalysisCancelledError(operation, {
-            cause: this.#deadline.signal.reason,
-          });
-    }
-    if (cause instanceof SdkError && cause.code === SdkErrorCode.RequestTimeout)
-      return new AnalysisTimeoutError(operation, this.timeoutMs, {
-        cause,
-        ...jebMcpTimeoutGuidance(this.phase, this.timeoutMs, this.source),
-      });
-    return cause;
+  #timeout(cause: unknown): AnalysisTimeoutError {
+    return new AnalysisTimeoutError(this.operation, this.timeoutMs, {
+      cause,
+      ...jebMcpTimeoutGuidance(this.phase, this.timeoutMs, this.source),
+    });
+  }
+
+  interruption(rejection: SdkError): AnalysisError | undefined {
+    if (rejection === this.#interruption) return this.#reported;
+    if (rejection.code === SdkErrorCode.RequestTimeout)
+      return this.#timeout(rejection);
+    return undefined;
   }
 
   dispose(): void {

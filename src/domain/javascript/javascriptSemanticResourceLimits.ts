@@ -1,3 +1,4 @@
+import type { AnalysisParameterLimit } from "../analysisSettings.js";
 import type {
   JavaScriptSemanticResourceLimit,
   JavaScriptSemanticValue,
@@ -20,7 +21,6 @@ const resourceControls = {
   ],
 } as const;
 
-/** One owner maps exhaustion classes to controls and effective coverage facts. */
 export const semanticResourceLimitFacts = (
   resourceLimit: JavaScriptSemanticResourceLimit,
   precision: JavaScriptSemanticPrecision = JAVASCRIPT_SEMANTIC_PRECISION_DEFAULTS,
@@ -35,7 +35,39 @@ export const semanticResourceLimitFacts = (
   };
 };
 
-/** Exact caller control and effective value at the evaluator boundary. */
+export type JavaScriptSemanticPrecisionControl =
+  keyof JavaScriptSemanticPrecision;
+
+export const semanticPrecisionControl = (
+  control: JavaScriptSemanticPrecisionControl,
+  precision: JavaScriptSemanticPrecision = JAVASCRIPT_SEMANTIC_PRECISION_DEFAULTS,
+): AnalysisParameterLimit => ({
+  control_kind: "parameter",
+  parameter: `semantic_precision.${control}`,
+  effective_value: precision[control],
+  unit: control === "primitive_bytes" ? "bytes" : "count",
+  minimum: 1,
+  maximum: Number.MAX_SAFE_INTEGER,
+  default_value: JAVASCRIPT_SEMANTIC_PRECISION_DEFAULTS[control],
+  applies_at: "next_call",
+});
+
+export const semanticPrecisionControls = (
+  resourceLimits: Iterable<JavaScriptSemanticResourceLimit>,
+  controls: Iterable<JavaScriptSemanticPrecisionControl>,
+  precision: JavaScriptSemanticPrecision = JAVASCRIPT_SEMANTIC_PRECISION_DEFAULTS,
+): AnalysisParameterLimit[] => {
+  const reached = new Set(controls);
+  for (const limit of resourceLimits) reached.add(resourceControls[limit][0]);
+  return (
+    Object.keys(
+      JAVASCRIPT_SEMANTIC_PRECISION_DEFAULTS,
+    ) as JavaScriptSemanticPrecisionControl[]
+  )
+    .filter((control) => reached.has(control))
+    .map((control) => semanticPrecisionControl(control, precision));
+};
+
 export const semanticResourceLimitReason = (
   resourceLimit: JavaScriptSemanticResourceLimit,
   precision: JavaScriptSemanticPrecision = JAVASCRIPT_SEMANTIC_PRECISION_DEFAULTS,
@@ -49,14 +81,12 @@ export const semanticResourceLimitReason = (
     "getter-expansion": `Getter expansion was conservatively bounded (maximum ${String(precision.getter_expansions)} scheduled states or a growing receiver cycle).`,
     "alias-selections": `Alias selection expansion was conservatively bounded (maximum ${String(precision.alias_selections)} additional selector states); selected paths remain unknown.`,
   };
-  return `${prefixes[resourceLimit]} Semantic ${resourceLimit} budget reached: semantic_precision.${control}=${String(value)} ${displayUnit} (default ${String(defaultValue)}). Increase semantic_precision.${control} on the next analysis call (analyze_javascript_application or analyze_web_bundle), or pass --semantic-precision JSON on the CLI; no REA restart is required. Worker memory, transfer and graph-retention limits remain independent. Cyclic or unsupported evaluations remain unknown regardless of budget.`;
+  return `${prefixes[resourceLimit]} Semantic ${resourceLimit} budget reached: semantic_precision.${control}=${String(value)} ${displayUnit} (default ${String(defaultValue)}). Increase semantic_precision.${control} on the next analysis call (analyze_javascript_application or analyze_web_bundle); no REA restart is required. Worker memory, transfer and graph-retention limits remain independent. Cyclic or unsupported evaluations remain unknown regardless of budget.`;
 };
 
-/** Check UTF-16 length against worst-case JSON escaping without flattening. */
 const jsonStringBytesFromLength = (codeUnits: number): number =>
   codeUnits * 6 + 2;
 
-/** Bound string payload before JSON key serialization or candidate creation. */
 export const exceedsSemanticPrimitiveStringByteBudget = (
   strings: Iterable<string>,
   precision: JavaScriptSemanticPrecision = JAVASCRIPT_SEMANTIC_PRECISION_DEFAULTS,
@@ -69,7 +99,6 @@ export const exceedsSemanticPrimitiveStringByteBudget = (
   return false;
 };
 
-/** Bound all outputs of a primitive addition before concatenating any. */
 export const exceedsSemanticPrimitiveAdditionByteBudget = (
   left: readonly (string | number | boolean | null)[],
   right: readonly (string | number | boolean | null)[],
@@ -88,7 +117,6 @@ export const exceedsSemanticPrimitiveAdditionByteBudget = (
   return false;
 };
 
-/** Bound template interpolation outputs before creating concatenated strings. */
 export const exceedsSemanticTemplateByteBudget = (
   prefixes: readonly string[],
   suffixes: readonly string[],
@@ -104,7 +132,6 @@ export const exceedsSemanticTemplateByteBudget = (
   return false;
 };
 
-/** Make an explicit unknown value tagged with its effective semantic bound. */
 export const semanticResourceLimitUnknown = (
   resourceLimit: JavaScriptSemanticResourceLimit,
   precision: JavaScriptSemanticPrecision = JAVASCRIPT_SEMANTIC_PRECISION_DEFAULTS,

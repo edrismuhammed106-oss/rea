@@ -160,8 +160,6 @@ it.skipIf(process.platform === "win32")(
     const source = join(root, "large.apk");
     const snapshot = join(root, "target.apk");
     await writeFile(source, "");
-    // A sparse extent keeps fixture setup cheap while ensuring the copy cannot
-    // finish before the test observes its first output bytes and aborts it.
     await truncate(source, 64 * 1024 * 1024 * 1024);
 
     const controller = new AbortController();
@@ -182,7 +180,7 @@ it.skipIf(process.platform === "win32")(
               ({ size }) => size > 0,
               () => false,
             ),
-          { timeout: 10_000, interval: 10 },
+          { interval: 10 },
         )
         .toBe(true);
       controller.abort();

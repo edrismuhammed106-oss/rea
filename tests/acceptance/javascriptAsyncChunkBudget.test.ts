@@ -7,16 +7,16 @@ import { JAVASCRIPT_STATIC_FACT_BYTES } from "../../src/domain/javascript/javasc
 import { javascriptAsyncChunkCapacity } from "../fixtures/javascriptAsyncChunkCapacity.js";
 import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
 import { cliTest } from "../support/cli/cliFixture.js";
+import { runningTestDeadline } from "../support/runningTestDeadline.js";
+import { testWaitDeadline } from "../support/testWait.js";
 
 cliTest(
   "reports the complete-fact ceiling for wide async chunk metadata",
-  { timeout: 60_000 },
   async ({ cli }) => {
-    // This bounded public control exceeds the complete-fact allowance. The
-    // forked boundary regression separately owns call-argument capacity.
     const { source } = javascriptAsyncChunkCapacity(50_000);
     const root = await createTestTempDirectory("rea-async-chunk-budget-");
     await writeFile(join(root, "entry.cjs"), source);
+    const analysisTimeoutMs = runningTestDeadline() ?? testWaitDeadline();
     const response = await cli.run({
       arguments: [
         "analyze-javascript-application",
@@ -28,12 +28,10 @@ cliTest(
         "--max-heap-mb",
         "2048",
         "--analysis-timeout-ms",
-        "30000",
+        String(analysisTimeoutMs),
         "--json",
       ],
-      timeoutMs: 55_000,
     });
-    // Analysis retains the interrupted file rather than failing the command.
     expect(response.exitCode, `${response.stdout}\n${response.stderr}`).toBe(0);
     const result = javascriptApplicationAnalysisResultSchema.parse(
       parseEvidence(response.json).normalized_result,
@@ -55,6 +53,17 @@ cliTest(
         },
         details: expect.objectContaining({
           resource: "transport",
+          refusal: {
+            kind: "fixed_ceiling",
+            operation: "analyze_javascript_application",
+            allowance: "The JavaScript static checkpoint allowance",
+            allowance_kind: "bytes",
+            limit: JAVASCRIPT_STATIC_FACT_BYTES,
+            unit: "bytes",
+            narrowing: expect.stringContaining(
+              "raising max_heap_mb, paging, or exporting session Evidence",
+            ),
+          },
           reported_limits: expect.objectContaining({
             checkpoint_bytes: expect.any(Number),
             checkpoint_limit_bytes: JAVASCRIPT_STATIC_FACT_BYTES,
@@ -64,7 +73,7 @@ cliTest(
     ]);
     expect(JSON.stringify(failures)).not.toContain("call stack");
     expect(JSON.stringify(failures)).toContain(
-      "Raising max_heap_mb does not raise it",
+      "raising max_heap_mb, paging, or exporting session Evidence",
     );
   },
 );

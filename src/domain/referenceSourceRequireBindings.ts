@@ -1,3 +1,4 @@
+import type { JavaScriptMemberMutationAllowance } from "./javascript/javascriptSemanticWorkAllowance.js";
 import * as t from "@babel/types";
 import { posix } from "node:path";
 
@@ -6,7 +7,7 @@ import {
   semanticStaticPropertyKey,
   unwrapJavaScriptExpression,
 } from "./javascript/javascriptAstValues.js";
-import { isUnmodifiedGlobalReference } from "./javascript/javascriptSemanticAmbientWrites.js";
+import { isUnmodifiedGlobalReference } from "./javascript/javascriptSemanticGlobalReference.js";
 import {
   indexJavaScriptBindingsWithReceiversSteps,
   type JavaScriptReceiverIndex,
@@ -43,21 +44,21 @@ export type ReferenceSourceRequireInvocation =
   | t.OptionalCallExpression
   | t.NewExpression;
 
-/** Identify exact calls through a source-owned Node loader and their resolver base. */
 export const referenceSourceRequireCalls = (
   file: Pick<ParsedJavaScriptSource, "program">,
   path: string,
+  memberMutationAllowance?: JavaScriptMemberMutationAllowance,
 ): ReadonlyMap<
   ReferenceSourceRequireInvocation,
   ReferenceSourceRequireCall
 > => {
-  // Unmarked paths depend on package scope or compiler options. Preserve their
-  // candidate CommonJS edges; explicit module paths have no wrapper loader.
   const runtimeContext = javaScriptRuntimeContext(file.program);
   const index = completeSemanticSteps(
     indexJavaScriptBindingsWithReceiversSteps(
       file.program,
       runtimeContext === "module" ? undefined : "commonjs-wrapper",
+      undefined,
+      memberMutationAllowance,
     ),
   );
   const factoryBindings: ReadonlySet<string> = new Set();
@@ -178,7 +179,6 @@ export const referenceSourceRequireCalls = (
   );
 };
 
-/** `require.resolve` options replace the default search paths unless exact current-directory paths are supplied. */
 const requireResolveSearchBase = (
   operation: JavaScriptRequireCallFact["operation"],
   callArguments: JavaScriptRequireCallFact["arguments"],

@@ -1,3 +1,7 @@
+import {
+  fileIdentity,
+  fileSubjectDisplay,
+} from "../../fixtures/evidenceSubject.js";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect } from "vitest";
@@ -16,13 +20,11 @@ import { inspectMachoSchema } from "../../../src/domain/native/nativeInspection.
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { cliTest } from "../../support/cli/cliFixture.js";
 
-/** More exports than one call can receive as arguments on V8's default stack. */
 const EXPORTS = 130_000;
 
-/** Recreate the example's Mach-O Evidence with `count` exports, keeping its matching first row. */
 const machoExports = (count: number): Evidence => {
   const [source] = MANAGED_NATIVE_VERIFICATION_EXAMPLE.native_observations;
-  if (source?.subject == null) throw new Error("Missing native example");
+  if (source === undefined) throw new Error("Missing native example");
   const result = inspectMachoSchema.parse(source.normalized_result);
   const [match] = result.exports.items;
   if (match === undefined) throw new Error("Missing matching export");
@@ -38,9 +40,9 @@ const machoExports = (count: number): Evidence => {
     });
   return createEvidence(
     {
-      path: source.subject.local_path,
-      sha256: source.subject.digest.sha256,
-      format: source.subject.format,
+      path: fileSubjectDisplay(source.subject).local_path,
+      sha256: fileIdentity(source.subject).sha256,
+      format: fileIdentity(source.subject).format,
     },
     source.provider,
     {
@@ -56,7 +58,6 @@ const machoExports = (count: number): Evidence => {
   );
 };
 
-/** P/Invoke outcomes, apart from the native record identity they cite. */
 const outcomes = (
   result: ManagedNativeVerificationResult,
   native: Evidence,
@@ -107,5 +108,4 @@ cliTest(
       },
     });
   },
-  120_000,
 );

@@ -5,11 +5,15 @@ import {
   parseAsarHeaderAdmission,
 } from "../../config/asarHeaderAdmission.js";
 import { parseAsarListingAdmission } from "../../config/asarListingAdmission.js";
+import { resolveJavaScriptMemberMutationAllowance } from "../../config/javascriptMemberMutationAllowance.js";
 import { z } from "zod";
 
-import { ArtifactReaderFailure } from "../../artifacts/ArtifactReader.js";
-import { translateArtifactFailure } from "../../artifacts/ArtifactOperationFailure.js";
-import type { ArtifactResourceScope } from "../../artifacts/ArtifactResourceScope.js";
+import {
+  ArtifactReaderFailure,
+  bindArtifactFileCleanup,
+  type ArtifactResourceScope,
+  translateArtifactFailure,
+} from "../../resources/index.js";
 import {
   analyzeJavaScriptApplicationInputSchema,
   type JavaScriptApplicationAnalysisResult,
@@ -19,13 +23,15 @@ import {
   AnalysisAccessDeniedError,
   AnalysisOutputError,
 } from "../../domain/analysisErrorCore.js";
+import { hostDescriptorPressure } from "../../process/hostDescriptorPressure.js";
 import { ArtifactOperationError } from "../../domain/artifactOperationError.js";
 import { AnalysisError } from "../../domain/analysisErrorBase.js";
 import type { Evidence } from "../../domain/evidence.js";
 import { analysisInputErrorFromIssues } from "../../domain/inputIssueProjection.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import { ProviderAdapterError } from "../../domain/providerAdapterError.js";
-import type { ExecutionOptions } from "../AnalysisProvider.js";
+import type { ExecutionOptions } from "../../ports/AnalysisProvider.js";
+import type { JavaScriptSourceAnalysisFactory } from "../../ports/javascript/JavaScriptSourceAnalysisFactory.js";
 import { createOwnedJavaScriptApplicationEvidenceCooperatively } from "./JavaScriptApplicationEvidence.js";
 import {
   assertJavaScriptAnalysisActive,
@@ -40,17 +46,16 @@ import { JAVASCRIPT_APPLICATION_PROVIDER } from "../../domain/investigationProvi
 
 const OPERATION = "analyze_javascript_application" as const;
 
-/** Execution options plus the composition root's environment for admission settings. */
 export interface JavaScriptApplicationOptions extends ExecutionOptions {
+  readonly sourceAnalysis: JavaScriptSourceAnalysisFactory;
   readonly settings?: AnalysisSettingsReader;
   readonly environment?: Readonly<Record<string, string | undefined>>;
 }
 
-/** Statically analyze one local JavaScript/Electron application. */
 export const analyzeJavaScriptApplication = async (
   rawInput: unknown,
   scope: ArtifactResourceScope,
-  options: JavaScriptApplicationOptions = {},
+  options: JavaScriptApplicationOptions,
 ): Promise<Result<Evidence, AnalysisError>> => {
   const parsed = analyzeJavaScriptApplicationInputSchema.safeParse(rawInput);
   if (!parsed.success)
@@ -60,13 +65,11 @@ export const analyzeJavaScriptApplication = async (
   return analyzeJavaScriptApplicationValidated(parsed.data, scope, options);
 };
 
-/** Analyze input already parsed by a trusted adapter boundary. */
 export const analyzeJavaScriptApplicationValidated = async (
   input: z.output<typeof analyzeJavaScriptApplicationInputSchema>,
   scope: ArtifactResourceScope,
-  options: JavaScriptApplicationOptions = {},
+  options: JavaScriptApplicationOptions,
 ): Promise<Result<Evidence, AnalysisError>> => {
-  // An invalid setting is refused before analysis, never replaced by the default.
   const asarHeaderAdmission = parseAsarHeaderAdmission(
     options.environment?.[ASAR_HEADER_ADMISSION_SETTING],
   );
@@ -76,6 +79,11 @@ export const analyzeJavaScriptApplicationValidated = async (
   );
   if (!listingAdmission.ok) return listingAdmission;
   const overrides = options.settings?.().overrides;
+  const memberMutationAllowance = resolveJavaScriptMemberMutationAllowance(
+    options.environment,
+    overrides,
+  );
+  if (!memberMutationAllowance.ok) return memberMutationAllowance;
   const header = overrides?.["asar.max_header_bytes"];
   const listing = overrides?.["asar.max_listing_bytes"];
   const acceptedAdmission = {
@@ -102,10 +110,12 @@ export const analyzeJavaScriptApplicationValidated = async (
     reconstructed = await reconstructJavaScriptArtifact(
       input,
       scope,
+      options.sourceAnalysis,
       options.signal,
       options.progress,
       acceptedAdmission,
       overrides,
+      memberMutationAllowance.value,
     );
     const { electron_summary: summary, ...application } = reconstructed;
     await options.progress?.report({
@@ -170,20 +180,30 @@ export const analyzeJavaScriptApplicationValidated = async (
             result,
           );
         return err(
-          translateArtifactFailure(OPERATION, cause).retainPartialObservation(
-            evidence,
-          ),
+          translateArtifactFailure(
+            OPERATION,
+            input.input_path,
+            cause,
+          ).retainPartialObservation(evidence),
         );
       } catch (completionCause: unknown) {
-        // A validation or Evidence failure while finishing the partial result
-        // remains the primary failure instead of being hidden by cancellation.
         cause = completionCause;
       }
     }
-    // Preserve execution constraints and their completed partial Evidence.
     if (cause instanceof AnalysisError) return err(cause);
-    if (cause instanceof ArtifactReaderFailure)
-      return err(translateArtifactFailure(OPERATION, cause));
+    if (cause instanceof ArtifactReaderFailure) {
+      const pressure =
+        cause.reason === "io" && cause.cleanup === undefined
+          ? hostDescriptorPressure(OPERATION, cause.cause, {
+              input_path: input.input_path,
+            })
+          : undefined;
+      if (pressure !== undefined) {
+        bindArtifactFileCleanup(cause, pressure);
+        return err(pressure);
+      }
+      return err(translateArtifactFailure(OPERATION, input.input_path, cause));
+    }
     if (cause instanceof z.ZodError)
       return err(
         new AnalysisOutputError(OPERATION, describeResultSchemaFailure(cause), {
@@ -205,20 +225,21 @@ export const analyzeJavaScriptApplicationValidated = async (
         ...(typeof syscall === "string" ? { syscall } : {}),
       };
       return err(
-        cause.code === "EACCES" || cause.code === "EPERM"
-          ? new AnalysisAccessDeniedError(
-              OPERATION,
-              input.input_path,
-              cause.code,
-              { cause, diagnostics },
-            )
-          : new ArtifactOperationError(
-              OPERATION,
-              "io",
-              undefined,
-              cause.message,
-              { cause, diagnostics },
-            ),
+        hostDescriptorPressure(OPERATION, cause, diagnostics) ??
+          (cause.code === "EACCES" || cause.code === "EPERM"
+            ? new AnalysisAccessDeniedError(
+                OPERATION,
+                input.input_path,
+                cause.code,
+                { cause, diagnostics },
+              )
+            : new ArtifactOperationError(
+                OPERATION,
+                "io",
+                undefined,
+                cause.message,
+                { cause, diagnostics },
+              )),
       );
     }
     return err(

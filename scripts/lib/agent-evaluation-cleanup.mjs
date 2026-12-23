@@ -1,24 +1,32 @@
 import { rm } from "node:fs/promises";
 
-import { closeVerifierResources } from "./verifier-cleanup.mjs";
-
-/** Remove copied authentication independently; retain ordinary files until commands release. */
 export async function closeAgentEvaluation({
+  fixture,
   commands,
   authPath,
-  evaluationRoot,
   keepFixtures,
 }) {
-  let commandsReleased = false;
-  await closeVerifierResources([
-    async () => {
-      await commands.close();
-      commandsReleased = true;
-    },
-    () => rm(authPath, { force: true }),
-    async () => {
-      if (commandsReleased && !keepFixtures)
-        await rm(evaluationRoot, { recursive: true, force: true });
-    },
-  ]);
+  fixture.releaseAfter(() => commands.close());
+  const failures = [];
+  const cleanupLeases = [];
+  try {
+    await (keepFixtures
+      ? fixture.keep("REA_AGENT_EVAL_KEEP_FIXTURES=true")
+      : fixture.release());
+  } catch (cause) {
+    if (cause instanceof AggregateError && cause.cleanupLeases !== undefined) {
+      failures.push(...cause.errors);
+      cleanupLeases.push(...cause.cleanupLeases);
+    } else failures.push(cause);
+  }
+  try {
+    await rm(authPath, { force: true });
+  } catch (cause) {
+    failures.push(cause);
+  }
+  if (failures.length > 0)
+    throw Object.assign(
+      new AggregateError(failures, "Verifier cleanup failed"),
+      cleanupLeases.length > 0 ? { cleanupLeases } : {},
+    );
 }

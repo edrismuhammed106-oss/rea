@@ -54,8 +54,6 @@ console.log("controlled runner fixture");
   };
 };
 
-// Package runners set these variables for the bin they launch from a temporary cache.
-// Decoy runners record any accidental acquisition; setup retains its launch identity.
 for (const { runner, userAgent } of [
   { runner: "npx", userAgent: "npm/10.9.0 node/v24.11.0 linux x64" },
   { runner: "bunx", userAgent: "bun/1.4.2 npm/? node/v26.3.0 linux x64" },
@@ -75,7 +73,6 @@ for (const { runner, userAgent } of [
           arguments: arguments_,
           cwd: home,
           environment,
-          timeoutMs: 20_000,
         });
       const setup = await run([
         "setup",
@@ -118,7 +115,12 @@ for (const { runner, userAgent } of [
       ]);
       const doctor = await run(["doctor", "--client", "omp", "--json"]);
       expect(doctor.json).toMatchObject({
-        identity: { registrations: [{ client: "omp", state: "aligned" }] },
+        identity: {
+          registrations: [
+            { client: "amp", state: "aligned" },
+            { client: "omp", state: "aligned" },
+          ],
+        },
       });
       const repeat = await run([
         "setup",

@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 
 import { createTestTempDirectory } from "../../../tests/fixtures/temporaryDirectory.js";
 import { DesktopContentStore } from "../../desktop/DesktopContentStore.js";
+import { walkHomeState } from "../../desktop/HomeStateWalker.js";
 import { CheckpointRecorder } from "./DesktopCheckpointRecorder.js";
 
 const unprivileged = process.platform !== "win32" && process.getuid?.() !== 0;
@@ -30,6 +31,7 @@ it.skipIf(process.platform === "win32")(
         maxEntries: 100,
       },
       store,
+      walkHomeState,
     );
     await recorder.record("baseline", "baseline", 0);
     expect(recorder.baselineNonFiles).toContainEqual({
@@ -59,9 +61,9 @@ describe.skipIf(!unprivileged)("CheckpointRecorder", () => {
         maxEntries: 100,
       },
       store,
+      walkHomeState,
     );
     await recorder.record("baseline", "baseline", 0);
-    // The directory cannot be listed while the file changes.
     await writeFile(file, "version two");
     await chmod(directory, 0o000);
     try {
@@ -84,4 +86,41 @@ describe.skipIf(!unprivileged)("CheckpointRecorder", () => {
       }),
     ]);
   });
+});
+
+it("keeps the last committed digest when a changed file fails to retain", async () => {
+  const root = await createTestTempDirectory("desktop-retry-");
+  const file = join(root, "document");
+  await writeFile(file, "old");
+  const store = new DesktopContentStore(root, 1024, 4096);
+  await store.prepare();
+  const recorder = new CheckpointRecorder(
+    {
+      roots: [file],
+      contentRoots: [file],
+      stateDirectories: [],
+      excluded: [],
+      maxEntries: 10,
+    },
+    store,
+    walkHomeState,
+  );
+  try {
+    const baseline = await recorder.record("baseline", "baseline", 0);
+    const digest = baseline.retained[0]!.sha256;
+    await writeFile(file, "changed");
+    const retain = store.retain.bind(store);
+    const failure = new Error("write interrupted");
+    store.retain = async () => {
+      throw failure;
+    };
+    await expect(recorder.record("failed", "request", 1)).rejects.toBe(failure);
+    store.retain = retain;
+    const retry = await recorder.record("retry", "request", 2);
+    expect(retry.changes[0]?.before?.sha256).toBe(digest);
+    expect(recorder.checkpoints).toHaveLength(2);
+  } finally {
+    await store.close();
+    await store.discard();
+  }
 });

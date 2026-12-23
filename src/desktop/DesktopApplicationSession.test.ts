@@ -14,11 +14,12 @@ import * as sessionObservations from "./DesktopSessionObservations.js";
 import type { ProcessCleanupResult } from "../process/ProcessOwnership.js";
 import * as runTokenObservations from "../process/ProcessRunTokenObservations.js";
 import { isProcessOwnershipInspectionCancellation } from "../process/ProcessInspectionCancellation.js";
-import { assertArtifactReadActive } from "../artifacts/ArtifactFileOperation.js";
-import {
-  runDesktopSession,
-  type DesktopSessionPlan,
-} from "./DesktopApplicationSession.js";
+import { assertArtifactReadActive } from "../resources/ArtifactFileOperation.js";
+import { runDesktopSession } from "./DesktopApplicationSession.js";
+import type {
+  DesktopSessionPlan,
+  SessionRequest,
+} from "../ports/DesktopApplicationSession.js";
 import { X11WindowObserver } from "./X11WindowObserver.js";
 
 vi.mock("../process/TokenOwnedTermination.js", async (importOriginal) => {
@@ -36,7 +37,6 @@ const noWindows = {
   sample: async () => ({ state: "listed", windows: [] }),
 } as unknown as X11WindowObserver;
 
-/** A plan that launches `script` with sh and never sends a request. */
 const shellPlan = (
   root: string,
   script: string,
@@ -56,7 +56,6 @@ const shellPlan = (
   signal: undefined,
 });
 
-/** Real inert child lifetime; native inspection facts are deliberately not claimed. */
 const inertSessionPorts = () => {
   let child: providerProcess.ProviderProcessHandle | undefined;
   let lifetime: Promise<void> | undefined;
@@ -140,6 +139,67 @@ const inertSessionPorts = () => {
   };
 };
 
+it.skipIf(process.platform === "win32")(
+  "assigns distinct names to unnamed requests at an occupied timestamp",
+  async () => {
+    const root = await createTestTempDirectory("desktop-session-names-");
+    const inert = inertSessionPorts();
+    vi.spyOn(
+      sessionObservations.SessionObservations.prototype,
+      "now",
+    ).mockReturnValue(500);
+    vi.spyOn(sessionObservations, "sampleProcesses").mockResolvedValue(
+      undefined,
+    );
+    vi.mocked(terminateTokenOwnedProcesses).mockImplementationOnce(
+      async (owner, grace) => {
+        await inert.finish();
+        const actual = await vi.importActual<
+          typeof import("../process/TokenOwnedTermination.js")
+        >("../process/TokenOwnedTermination.js");
+        return actual.terminateTokenOwnedProcesses(owner, grace, inert.host);
+      },
+    );
+    const requests: SessionRequest[] = [
+      { kind: "checkpoint", name: "checkpoint-500" },
+      { kind: "checkpoint", name: "checkpoint-500-2" },
+      { kind: "checkpoint", name: undefined },
+      { kind: "checkpoint", name: undefined },
+      { kind: "checkpoint", name: "checkpoint-500-3" },
+      { kind: "stop" },
+    ];
+    const names: string[] = [];
+    const refusals: string[] = [];
+    try {
+      const outcome = await runDesktopSession({
+        ...shellPlan(root, "exit 0"),
+        argv: inert.argv,
+        pollIntervalMs: 0,
+        nextRequest: () => requests.shift() ?? { kind: "stop" },
+        checkpoint: async (name) => {
+          names.push(name);
+        },
+        report: async (_message, event) => {
+          if (event?.kind === "checkpoint_refused") refusals.push(event.name);
+        },
+      });
+      expect(outcome.session.end_reason).toBe("stop_requested");
+      expect(names).toEqual([
+        "checkpoint-500",
+        "checkpoint-500-2",
+        "checkpoint-500-3",
+        "checkpoint-500-4",
+        "stop",
+        "exit",
+      ]);
+      expect(refusals).toEqual(["checkpoint-500-3"]);
+    } finally {
+      await inert.finish();
+      vi.restoreAllMocks();
+    }
+  },
+);
+
 describe.skipIf(process.platform !== "linux")("runDesktopSession", () => {
   it("releases the application once when the exit checkpoint fails after release", async () => {
     const root = await createTestTempDirectory("desktop-session-");
@@ -157,7 +217,7 @@ describe.skipIf(process.platform !== "linux")("runDesktopSession", () => {
     await expect(runDesktopSession(plan)).rejects.toBe(failure);
     expect(checkpoints).toEqual(["stop", "exit"]);
     expect(vi.mocked(terminateTokenOwnedProcesses)).toHaveBeenCalledTimes(1);
-  }, 30_000);
+  });
 
   it("launches the application without the agent environment's variables", async () => {
     const root = await createTestTempDirectory("desktop-session-env-");
@@ -184,7 +244,7 @@ describe.skipIf(process.platform !== "linux")("runDesktopSession", () => {
         "REA_PROCESS_RUN_ID",
       ]),
     );
-  }, 30_000);
+  });
 });
 
 describe.skipIf(process.platform !== "linux")(
@@ -192,7 +252,6 @@ describe.skipIf(process.platform !== "linux")(
   () => {
     it("keeps watching a worker whose launcher exited before it was sampled", async () => {
       const root = await createTestTempDirectory("desktop-session-worker-");
-      // The middle shell exits at once, so no parent link reaches the worker.
       const outcome = await runDesktopSession(
         shellPlan(
           root,
@@ -209,7 +268,7 @@ describe.skipIf(process.platform !== "linux")(
             entry.pid !== outcome.session.launch_pid,
         ).length,
       ).toBeGreaterThan(0);
-    }, 30_000);
+    });
 
     it("does not take samples whose window list was unreadable as the application having exited", async () => {
       const root = await createTestTempDirectory("desktop-session-unread-");
@@ -230,7 +289,7 @@ describe.skipIf(process.platform !== "linux")(
       expect(outcome.session.end_reason).toBe("application_exited");
       expect(outcome.unreadableWindowSamples).toBe(4);
       expect(samples).toBeGreaterThanOrEqual(6);
-    }, 30_000);
+    });
   },
 );
 
@@ -372,7 +431,6 @@ describe.skipIf(process.platform === "win32")(
       const root = await createTestTempDirectory("desktop-session-stderr-");
       const cause =
         "[error] notes: Unable to find an appropriate java runtime.";
-      // About 16 KiB of warnings, then the cause, as an app that fails at launch writes.
       const outcome = await runDesktopSession(
         shellPlan(
           root,
@@ -385,7 +443,7 @@ describe.skipIf(process.platform === "win32")(
       expect(stderr).not.toContain("runtime 0 of 400");
       expect(Buffer.byteLength(stderr)).toBeLessThanOrEqual(8 * 1024);
       expect(stderr_truncated).toBe(true);
-    }, 30_000);
+    });
 
     it("gives each checkpoint the titles the app's own windows have shown so far", async () => {
       const root = await createTestTempDirectory("desktop-session-titles-");
@@ -398,7 +456,6 @@ describe.skipIf(process.platform === "win32")(
         window_type: null,
       });
       let samples = 0;
-      // The app's window closes after a few samples, so the session ends with it.
       const windows = {
         sample: async () => ({
           state: "listed",
@@ -422,7 +479,7 @@ describe.skipIf(process.platform === "win32")(
       });
 
       expect(seen.at(-1)).toEqual(["today.txt - Notes"]);
-    }, 30_000);
+    });
 
     it("launches the app with glibc's fatal errors sent to its stderr, not its terminal", async () => {
       const root = await createTestTempDirectory("desktop-session-libc-");
@@ -435,6 +492,6 @@ describe.skipIf(process.platform === "win32")(
       );
 
       expect(outcome.session.stderr).toContain("LIBC_FATAL_STDERR_=1");
-    }, 30_000);
+    });
   },
 );

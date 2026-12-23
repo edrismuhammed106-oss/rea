@@ -1,3 +1,5 @@
+import { windowsNativeHostSupported } from "../domain/windowsNativeArtifactHost.js";
+import { HOST_PLATFORM, type HostPlatform } from "../platform/HostPlatform.js";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -10,15 +12,14 @@ import {
   parseWindowsNativeManifest,
   validateWindowsNativeArtifact,
 } from "../domain/windowsNativeArtifact.js";
-import { RuntimeControlUnavailableError } from "../process/RuntimeControlUnavailableError.js";
+import { RuntimeControlUnavailableError } from "../domain/runtimeControlUnavailableError.js";
+import { errorMessage } from "../kernel/errorMessage.js";
+import { isRecord } from "../kernel/isRecord.js";
 
-/** A native resource remains opaque until the addon validates its object tag. */
-export const windowsHandleSchema = z.custom<object>(
-  (value): value is object =>
-    typeof value === "object" && value !== null && !Array.isArray(value),
+export const windowsHandleSchema = z.custom<object>((value): value is object =>
+  isRecord(value),
 );
 
-/** Observed identity of an opened local NTFS or ReFS object. */
 export const windowsFileIdentitySchema = z.strictObject({
   requestedPath: z.string(),
   finalPath: z.string(),
@@ -39,8 +40,11 @@ const inspectionSchema = z.strictObject({
   atomicJobAssignment: z.literal(true),
   killOnOwnerClose: z.literal(true),
   protocolStdin: z.boolean().optional(),
-  /** Absent from artifacts built before owned Job Object commit limits. */
   jobMemoryLimit: z.literal(true).optional(),
+  runtimeWriteTransient: z.literal(true).optional(),
+  processSample: z.literal(true).optional(),
+  configPathOwnership: z.literal(true).optional(),
+  nativeUi: z.literal(true).optional(),
 });
 
 type NativeCall = (
@@ -53,13 +57,11 @@ const bindingSchema = z.strictObject({
   ),
 });
 
-/** Validated native operations and the observations establishing readiness. */
 export interface WindowsNativeAuthority {
   readonly call: NativeCall;
   readonly inspection: z.infer<typeof inspectionSchema>;
 }
 
-/** Availability of the bundled native implementation, including load failures. */
 export type WindowsNativeLoadResult =
   | { readonly available: true; readonly authority: WindowsNativeAuthority }
   | {
@@ -71,11 +73,9 @@ export type WindowsNativeLoadResult =
         | "load"
         | "self-test"
         | "inspection";
-      /** Only a failed native invocation can recover on a later query. */
       readonly retryable?: true;
     };
 
-/** Trusted package reads and module loading, replaceable in loader tests. */
 export interface WindowsNativeLoadHost {
   readonly platform: NodeJS.Platform;
   readonly architecture: string;
@@ -87,9 +87,8 @@ export interface WindowsNativeLoadHost {
 }
 
 const missingWindowsNativeFileReason = (file: string): string =>
-  `Missing packaged Windows native file native/windows/build/${file} (ENOENT). Restore both native/windows/build/manifest.json and native/windows/build/rea-windows-x64.node from the rea-agents@${PACKAGE_METADATA.version} tarball or build them with native/windows/README.md; no native artifact was loaded.`;
+  `Missing packaged Windows native file native/windows/build/${file} (ENOENT). Restore both native/windows/build/manifest.json and native/windows/build/rea-windows-x64.node from the rea-agents@${PACKAGE_METADATA.version} tarball only when this checkout matches that published release's native contract. Matching package version alone is insufficient; otherwise build them from this exact source checkout using native/windows/README.md. No native artifact was loaded.`;
 
-/** Recovery when Windows refuses to load the verified artifact, for example by code-integrity policy. */
 export const WINDOWS_NATIVE_LOAD_REFUSED_REMEDIATION =
   "The file matched the package manifest, so restoring or reinstalling it will not help. If Windows reports that an Application Control policy blocked the file, Smart App Control or an App Control for Business policy refused it. Windows native controls, which Ghidra and JADX need on Windows, stay unavailable; rea setup can still register clients. Run REA on a host whose policy allows this file, or ask the REA maintainers about a signed build.";
 
@@ -98,7 +97,6 @@ export type WindowsNativeFailureStage = Exclude<
   { available: true }
 >["failureStage"];
 
-/** Stage-specific recovery guidance for an unavailable Windows native authority. */
 export const windowsNativeFailureRemediation = (
   failureStage: WindowsNativeFailureStage,
 ): string =>
@@ -107,12 +105,11 @@ export const windowsNativeFailureRemediation = (
     : failureStage === "load"
       ? WINDOWS_NATIVE_LOAD_REFUSED_REMEDIATION
       : failureStage === "artifact"
-        ? "Use the matching Windows x64 REA package, or restore native/windows/build/manifest.json and native/windows/build/rea-windows-x64.node from the same-version rea-agents tarball or build them with native/windows/README.md. The loader checks version, ABI, architecture, and digest before granting authority; no download or install is performed automatically."
+        ? "Use the matching published Windows x64 REA package. Restore native/windows/build/manifest.json and native/windows/build/rea-windows-x64.node from a same-version rea-agents tarball only for its corresponding release source. Matching package version alone is insufficient for an unreleased checkout; otherwise build them from this exact source checkout using native/windows/README.md. The loader checks version, ABI, architecture, and digest before granting authority; no download or install is performed automatically."
         : failureStage === "inspection"
           ? "Install the matching Windows x64 REA package; its native inspection must prove every required security control."
           : "Inspect the preserved native self-test error. Check that the process has a writable local NTFS/ReFS temporary directory and that its filesystem, DACL, Job Object, and cleanup operations are permitted. Resolve the reported constraint, then rerun rea doctor; reinstalling Ghidra or Java cannot fix this self-test.";
 
-/** Refusal when the Windows native authority cannot be loaded or self-tested before launch. */
 export class WindowsNativeAuthorityUnavailableError extends RuntimeControlUnavailableError {
   readonly code = "windows-native-authority-unavailable";
   readonly failureStage: WindowsNativeFailureStage;
@@ -127,6 +124,8 @@ export class WindowsNativeAuthorityUnavailableError extends RuntimeControlUnavai
   }
 }
 
+class MissingWindowsNativeFileError extends Error {}
+
 const readPackagedWindowsNativeFile = <T>(file: string, read: () => T): T => {
   try {
     return read();
@@ -137,16 +136,18 @@ const readPackagedWindowsNativeFile = <T>(file: string, read: () => T): T => {
       "code" in cause &&
       cause.code === "ENOENT"
     )
-      throw new Error(missingWindowsNativeFileReason(file), { cause });
+      throw new MissingWindowsNativeFileError(
+        missingWindowsNativeFileReason(file),
+        { cause },
+      );
     throw cause;
   }
 };
 
-/** Validate compatibility and artifact identity before invoking the native addon. */
 export const loadWindowsNativeAuthority = (
   host: WindowsNativeLoadHost,
 ): WindowsNativeLoadResult => {
-  if (host.platform !== "win32" || host.architecture !== "x64")
+  if (!windowsNativeHostSupported(host))
     return {
       available: false,
       failureStage: "host",
@@ -181,7 +182,7 @@ export const loadWindowsNativeAuthority = (
       return {
         available: false,
         failureStage: "load",
-        reason: `REA Windows native controls are unavailable: Windows refused to load the verified native/windows/build/rea-windows-x64.node: ${cause instanceof Error ? cause.message : String(cause)} ${WINDOWS_NATIVE_LOAD_REFUSED_REMEDIATION}`,
+        reason: `REA Windows native controls are unavailable: Windows refused to load the verified native/windows/build/rea-windows-x64.node: ${errorMessage(cause)} ${WINDOWS_NATIVE_LOAD_REFUSED_REMEDIATION}`,
       };
     }
     const binding = bindingSchema.parse(loadedModule);
@@ -193,7 +194,7 @@ export const loadWindowsNativeAuthority = (
         available: false,
         failureStage: "self-test",
         retryable: true,
-        reason: `REA Windows native self-test failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+        reason: `REA Windows native self-test failed: ${errorMessage(cause)}`,
       };
     }
     const parsed = inspectionSchema.safeParse(observed);
@@ -206,23 +207,27 @@ export const loadWindowsNativeAuthority = (
     const inspection = parsed.data;
     return { available: true, authority: { call: binding.call, inspection } };
   } catch (cause: unknown) {
+    const recovery =
+      cause instanceof MissingWindowsNativeFileError
+        ? ""
+        : `. ${windowsNativeFailureRemediation("artifact")}`;
     return {
       available: false,
       failureStage: "artifact",
-      reason: `REA Windows native controls are unavailable: ${cause instanceof Error ? cause.message : String(cause)}`,
+      reason: `REA Windows native controls are unavailable: ${errorMessage(cause)}${recovery}`,
     };
   }
 };
 
 let cached: WindowsNativeLoadResult | undefined;
 
-/** Cache stable admission; let a later query retry failed owned inspection. */
-export const systemWindowsNativeAuthority = (): WindowsNativeLoadResult => {
-  if (cached?.available === false && cached.retryable === true)
-    cached = undefined;
-  cached ??= loadWindowsNativeAuthority({
-    platform: process.platform,
-    architecture: process.arch,
+const loadPackagedWindowsNativeAuthority = ({
+  platform,
+  architecture,
+}: HostPlatform): WindowsNativeLoadResult =>
+  loadWindowsNativeAuthority({
+    platform,
+    architecture,
     nodeApiVersion: process.versions.napi,
     packageVersion: PACKAGE_METADATA.version,
     readManifest: () => {
@@ -252,10 +257,17 @@ export const systemWindowsNativeAuthority = (): WindowsNativeLoadResult => {
       return value;
     },
   });
+
+export const systemWindowsNativeAuthority = (
+  host: HostPlatform = HOST_PLATFORM,
+): WindowsNativeLoadResult => {
+  if (host !== HOST_PLATFORM) return loadPackagedWindowsNativeAuthority(host);
+  if (cached?.available === false && cached.retryable === true)
+    cached = undefined;
+  cached ??= loadPackagedWindowsNativeAuthority(host);
   return cached;
 };
 
-/** Require the verified backend when an operation depends on native authority. */
 export const requireWindowsNativeAuthority = (): WindowsNativeAuthority => {
   const loaded = systemWindowsNativeAuthority();
   if (!loaded.available)

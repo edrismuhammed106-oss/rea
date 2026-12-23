@@ -4,10 +4,10 @@ import { expect, it } from "vitest";
 import { OwnedCommandFailure } from "../../../src/process/OwnedCommand.js";
 import { retainOwnedCommandCleanup } from "../../../src/providers/OwnedCommandCleanup.js";
 import { createInspectionResources } from "../../fixtures/inspectionResources.js";
-import { ArtifactResourceRetryFailure } from "../../../src/artifacts/ArtifactResourceScope.js";
+import { ArtifactResourceRetryFailure } from "../../../src/resources/ArtifactResourceScope.js";
+import { releaseOwnedCleanup } from "../../support/cleanupRelease.js";
 
 it("retains every owned label without inventing a missing cleanup capability", async () => {
-  // Model unavailable capabilities only; these labels name no real resources.
   const resources = createInspectionResources();
   const labels = ["controlled-run", "controlled-leader", "controlled-group"];
   const cause = new OwnedCommandFailure(
@@ -52,7 +52,7 @@ it("reports only live helper peers across partial cleanup and retry", async () =
             throw cleanup;
           }
           labels = [];
-          cleanup.resolveCleanup();
+          releaseOwnedCleanup(cleanup);
         },
       },
     },
@@ -75,7 +75,7 @@ it("reports only live helper peers across partial cleanup and retry", async () =
     expect(cleanup.cleanupIncomplete).toBe(false);
   } finally {
     labels = [];
-    cleanup.resolveCleanup();
+    releaseOwnedCleanup(cleanup);
     await resources.close();
   }
 });

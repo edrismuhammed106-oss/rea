@@ -30,6 +30,28 @@ it("advertises the same unsupported PTY environment name as runtime admission", 
     }),
   ).toBe(true);
   expect(validate({ REA_PROCESS_RUN_ID: "reserved" })).toBe(false);
+  for (const name of ["", "A=B", "A\0B"]) {
+    const environment = { [name]: "value" };
+    expect(validate(environment), name).toBe(false);
+    expect(
+      processScenarioSchema.safeParse({ ...baseScenario, environment }).success,
+      name,
+    ).toBe(false);
+  }
+  for (const name of [
+    "REA_PROCESS_RUN_ID_2",
+    "REA_PROCESS_RUN",
+    "XREA_PROCESS_RUN_ID",
+  ]) {
+    expect(validate({ [name]: "value" }), name).toBe(true);
+    expect(
+      processScenarioSchema.safeParse({
+        ...baseScenario,
+        environment: { [name]: "value" },
+      }).success,
+      name,
+    ).toBe(true);
+  }
 });
 
 it("defaults the finalization interval to zero without changing committed identity", () => {
@@ -96,7 +118,13 @@ it.each([-1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
   (finalization_ms) => {
     expect(() =>
       processScenarioSchema.parse({ ...baseScenario, finalization_ms }),
-    ).toThrow();
+    ).toThrow(
+      expect.objectContaining({
+        issues: expect.arrayContaining([
+          expect.objectContaining({ path: ["finalization_ms"] }),
+        ]),
+      }),
+    );
   },
 );
 
@@ -166,7 +194,6 @@ it("keeps scenario identity without finalization while versioning corrected port
     settle_ms: 50,
   });
 
-  // Digests computed from the compiled base commit before finalization_ms existed.
   expect(
     digestProcessCommitment(processScenarioCommitment(scenario)),
     "the full scenario commitment is unchanged",
@@ -352,7 +379,6 @@ it("keeps native and PTY environment admission distinct through Standard Schema 
 });
 
 const planWith = (events: unknown[]) => {
-  // `dry_run` selects the operation, not the scenario, so a plan omits it.
   const { dry_run: _dryRun, ...scenario } = processScenarioSchema.parse({
     ...baseScenario,
     events: [{ at_ms: 1, type: "signal", signal: "SIGINT" }],
@@ -365,8 +391,6 @@ const planWith = (events: unknown[]) => {
 };
 
 it("rejects a plan whose events are out of order, as the input contract does", () => {
-  // A plan says the scenario was validated, so it cannot accept an ordering
-  // the input contract refuses (codex review on rea#8469).
   expect(
     processScenarioPlanSchema.safeParse(
       planWith([

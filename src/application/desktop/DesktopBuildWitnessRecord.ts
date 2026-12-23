@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { unknownTarget } from "../../domain/targetIdentity.js";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 
@@ -16,7 +16,7 @@ import type {
   AgentEnvComputer,
   RecordingManifest,
 } from "../../desktop/AgentEnvComputer.js";
-import { AGENTENV_PROVIDER } from "../../desktop/AgentEnvComputerHelper.js";
+import { AGENTENV_PROVIDER } from "../../desktop/AgentEnvProviderIdentity.js";
 import {
   LOGGED_ACTIONS,
   LOGGED_BYTES,
@@ -25,24 +25,23 @@ import {
   type BuildComputerAction,
   type ReadonlyActionLog,
 } from "./DesktopBuildActionLog.js";
-import { errorText } from "./DesktopBuildCommands.js";
 import { DESKTOP_PROVIDER } from "./DesktopCaptureRefusals.js";
 import {
   planOutputTree,
   writeOutputTree,
   desktopOutputFailure,
 } from "./DesktopOutputTree.js";
+import { errorMessage } from "../../kernel/errorMessage.js";
+import { sha256Hex } from "../../kernel/sha256Hex.js";
 
 const CHECK = "check_build_task";
 const RECORD = "witness.json";
 
-/** The computer routes the witness record reads. */
 export type RecordedComputer = Pick<
   AgentEnvComputer,
   "endRecording" | "recordingSegments"
 >;
 
-/** A logged action as the record keeps it: the log's entry, as JSON. */
 type RecordedAction = Omit<BuildComputerAction, "truncated_arguments"> & {
   readonly truncated_arguments?: string[];
 };
@@ -50,7 +49,6 @@ type RecordedAction = Omit<BuildComputerAction, "truncated_arguments"> & {
 type Recording = WitnessRecord["recording"];
 type Segment = { readonly path: string; readonly bytes: Buffer };
 
-/** The witness record: each stage's checks, the actions between them and the recording. */
 export type WitnessRecord = {
   readonly path: string;
   readonly evidence_id: string;
@@ -59,7 +57,6 @@ export type WitnessRecord = {
   readonly task: { readonly name: string; readonly sha256: string };
   readonly stages: WitnessStageRecord[];
   readonly actions: RecordedAction[];
-  /** How many of the earliest logged actions the log no longer keeps. */
   readonly actions_dropped: number;
   readonly recording:
     | {
@@ -73,7 +70,6 @@ export type WitnessRecord = {
     | { readonly error: string };
 };
 
-/** What the record is written from: the witnessed task, its stages and where its folder is. */
 export interface EndedWitness {
   readonly task: DesktopTask;
   readonly digest: string;
@@ -82,10 +78,6 @@ export interface EndedWitness {
   readonly stages: WitnessStageRecord[];
 }
 
-const sha256 = (bytes: Buffer) =>
-  createHash("sha256").update(bytes).digest("hex");
-
-/** A recording fetch that can resume after the manifest is known. */
 type RecordingFetch =
   | {
       readonly ok: true;
@@ -98,11 +90,6 @@ type RecordingFetch =
       readonly manifest?: RecordingManifest;
     };
 
-/**
- * End the recording and bring its segments back. A failure before the
- * manifest leaves nothing to resume; a failure after it keeps the manifest
- * so the next try only fetches the segments.
- */
 const fetchRecording = async (
   computer: RecordedComputer,
   recordingId: string,
@@ -113,7 +100,7 @@ const fetchRecording = async (
   try {
     manifest ??= await computer.endRecording(recordingId, signal);
   } catch (cause: unknown) {
-    return { ok: false, error: errorText(cause) };
+    return { ok: false, error: errorMessage(cause) };
   }
   try {
     const segments = await computer.recordingSegments(manifest, signal);
@@ -128,16 +115,15 @@ const fetchRecording = async (
             segment.path.split("/").at(-1) ?? segment.path,
           ),
           bytes: segment.bytes.length,
-          sha256: sha256(segment.bytes),
+          sha256: sha256Hex(segment.bytes),
         })),
       },
     };
   } catch (cause: unknown) {
-    return { ok: false, error: errorText(cause), manifest };
+    return { ok: false, error: errorMessage(cause), manifest };
   }
 };
 
-/** Write the recording's segments and the record's Evidence into the witness folder. */
 const writeRecordFolder = async (
   directory: string,
   files: readonly { readonly path: string; readonly bytes: Buffer }[],
@@ -160,7 +146,7 @@ const writeRecordFolder = async (
           await tree.write(
             file.path,
             Readable.from([file.bytes]),
-            { bytes: file.bytes.length, sha256: sha256(file.bytes) },
+            { bytes: file.bytes.length, sha256: sha256Hex(file.bytes) },
             signal,
           );
       },
@@ -189,7 +175,7 @@ const writeRecordFolder = async (
         cause instanceof AnalysisError
           ? cause
           : new ProviderAdapterError(AGENTENV_PROVIDER, CHECK, {
-              userMessage: `The witness record could not be written: ${errorText(cause)}`,
+              userMessage: `The witness record could not be written: ${errorMessage(cause)}`,
               cause,
               partialObservation: evidence,
             }),
@@ -197,7 +183,6 @@ const writeRecordFolder = async (
   }
 };
 
-/** What the record's action log leaves out: its earliest actions, and parts of long arguments. */
 const logLimitations = (
   actions: readonly RecordedAction[],
   dropped: number,
@@ -214,7 +199,6 @@ const logLimitations = (
     : []),
 ];
 
-/** Which stages graded files that had not settled by the bound, and which of them had a read cut there. */
 const unsettledLimitation = (
   stages: readonly WitnessStageRecord[],
 ): string[] => {
@@ -237,7 +221,6 @@ const unsettledLimitation = (
   ];
 };
 
-/** How the witness reached its check results, by the kind of task. */
 const howChecked = (task: DesktopTask): string => {
   if (isScreenTask(task))
     return "Checks took a screenshot of the computer and ran the bundle's own verifier as its judge, with the agentenv runner's Python and model endpoint, three votes a question; the judge sent each screenshot and the build's two examples to that model.";
@@ -246,7 +229,6 @@ const howChecked = (task: DesktopTask): string => {
     : "Checks read the app's data/get views and the task's readers' views, the readers run in the computer through computer-exec/v1, with REA's evaluator, as the exported verifier does; the verifier itself did not run.";
 };
 
-/** How a witness write ended: saved, retryable, or published with a failure and optional cleanup ownership. */
 export type WitnessWrite =
   | { readonly kind: "saved"; readonly record: WitnessRecord }
   | {
@@ -261,13 +243,6 @@ export type WitnessWrite =
       readonly release: (() => Promise<void>) | undefined;
     };
 
-/**
- * End the witness's recording, fetch it, and write the segments and
- * `witness.json`, the record as Evidence, into the witness folder. A
- * recording that has not been fetched is not written, so the next try can
- * resume it. A published folder whose handles fail to close is returned with
- * the record and the cleanup to retry.
- */
 export const writeWitnessRecord = async (
   computer: RecordedComputer,
   witness: EndedWitness,
@@ -278,7 +253,6 @@ export const writeWitnessRecord = async (
     pendingManifest,
   }: {
     readonly signal: AbortSignal;
-    /** Puts each known secret's handle in place of its value in what the record holds. */
     readonly redact?: (value: JsonValue) => JsonValue;
     readonly pendingManifest?: RecordingManifest | undefined;
   },
@@ -314,26 +288,29 @@ export const writeWitnessRecord = async (
     actions_dropped: dropped,
     recording,
   };
-  // Redacting keeps every string a string, so the record keeps its shape.
   const result = redact(
     recorded as unknown as JsonValue,
   ) as unknown as typeof recorded;
-  const evidence = createEvidence(undefined, DESKTOP_PROVIDER, {
-    predicateType: "rea.desktop-build-witness",
-    operation: CHECK,
-    parameters: { task: result.task.name, stages: witness.stages.length },
-    result: result as unknown as JsonValue,
-    confidence: "observed",
-    authority: "controlled-replay",
-    limitations: [
-      howChecked(witness.task),
-      ...("error" in recording
-        ? [`The recording is missing: ${recording.error}`]
-        : []),
-      ...logLimitations(actions, dropped),
-      ...unsettledLimitation(result.stages),
-    ],
-  });
+  const evidence = createEvidence(
+    unknownTarget("not-observed"),
+    DESKTOP_PROVIDER,
+    {
+      predicateType: "rea.desktop-build-witness",
+      operation: CHECK,
+      parameters: { task: result.task.name, stages: witness.stages.length },
+      result: result as unknown as JsonValue,
+      confidence: "observed",
+      authority: "controlled-replay",
+      limitations: [
+        howChecked(witness.task),
+        ...("error" in recording
+          ? [`The recording is missing: ${recording.error}`]
+          : []),
+        ...logLimitations(actions, dropped),
+        ...unsettledLimitation(result.stages),
+      ],
+    },
+  );
   const files = [
     ...("segments" in recording
       ? recording.segments.flatMap((target, index) => {

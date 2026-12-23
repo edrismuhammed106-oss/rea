@@ -11,6 +11,8 @@ import {
 } from "../localPath.js";
 
 const argument = processArgumentSchema.min(1).max(8192);
+const MAX_TSHARK_PACKET_COUNT = 2_147_483_647;
+
 const captureInputShape = z.strictObject({
   producer_limits: boundedProducerLimitsSchema,
   path: localPathStringSchema.describe("Absolute local capture path"),
@@ -36,7 +38,7 @@ const captureInputShape = z.strictObject({
     .number()
     .int()
     .positive()
-    .max(2147483647)
+    .max(MAX_TSHARK_PACKET_COUNT)
     .nullable()
     .default(null)
     .describe(
@@ -64,9 +66,6 @@ const captureInputShape = z.strictObject({
       "Return at most this many matching packets after filtering; default 50. Null explicitly returns all remaining matches within producer resource limits.",
     ),
 });
-// Bound UTF-8 selector text, terminators, option names and 64-bit argv pointers
-// before Set/flatMap expansion. 32 KiB reserves headroom below Linux execve's
-// 32-page argv+environment floor; ambient environments can still exhaust it.
 export const withinPacketCaptureSelectorBudget = (input: {
   fields: readonly string[];
   decode_as: readonly string[];
@@ -95,14 +94,10 @@ export const inspectPacketCaptureInputSchema =
   packetCaptureSelectionSchema.safeExtend({
     path: absoluteLocalPathStringSchema.describe("Absolute local capture path"),
   });
-export const packetCaptureOptionsSchema = captureInputShape
-  .omit({ path: true })
-  .refine(withinPacketCaptureSelectorBudget, packetCaptureSelectorBudgetIssue);
 export type InspectPacketCaptureInput = z.infer<
   typeof inspectPacketCaptureInputSchema
 >;
 
-/** Values remain strings; repeated occurrences remain ordered arrays. */
 export const packetFieldsSchema = z
   .object({
     "frame.number": fixedTupleSchema([z.string().regex(/^[1-9][0-9]*$/)]),

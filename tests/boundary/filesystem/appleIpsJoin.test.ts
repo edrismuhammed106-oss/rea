@@ -7,7 +7,7 @@ import {
 import { join } from "node:path";
 import { readFile, writeFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
-import { createAppleIpsService } from "../../../src/composition/binaryDiagnostics.js";
+import { createAppleIpsService } from "../../../src/composition/binaryDiagnostics/appleIps.js";
 import { appleIpsBytes } from "../../fixtures/binaryDiagnostics/appleIps.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 
@@ -52,7 +52,6 @@ const segmentCommand = (vmaddr: bigint): Buffer => {
   return bytes;
 };
 
-/** One little-endian 64-bit slice with an LC_UUID and an optional __TEXT. */
 const machoSlice = (spec: SliceSpec): Buffer => {
   const commands = [
     ...(spec.uuid === null ? [] : [uuidCommand(spec.uuid)]),
@@ -69,7 +68,6 @@ const machoSlice = (spec: SliceSpec): Buffer => {
   return Buffer.concat([header, body]);
 };
 
-/** A FAT container wrapping the given slices at 0x1000-byte alignment. */
 const fatImage = (slices: readonly SliceSpec[]): Buffer => {
   const alignment = 0x1000;
   const table = Buffer.alloc(8 + slices.length * 20);
@@ -326,6 +324,91 @@ describe("Apple IPS unknown architecture", () => {
       );
     },
   );
+});
+
+describe("Apple IPS family and subtype agreement", () => {
+  const ARM64_V8 = { type: 0x0100000c, subtype: 1 } as const;
+  const ARM64E = { type: 0x0100000c, subtype: 0x80000002 } as const;
+  const ARM64E_X1 = { type: 0x0100000c, subtype: 0x8000000c } as const;
+
+  it.each([
+    { recorded: "arm64", cpu: ARM64_V8, sliceArch: "arm64v8" },
+    { recorded: "arm64e", cpu: ARM64E_X1, sliceArch: "arm64e.x1" },
+  ])(
+    "joins a $recorded report against a $sliceArch slice of the same family",
+    async ({ recorded, cpu, sliceArch }) => {
+      const root = await createTestTempDirectory("rea-ips-family-join-");
+      const report = await inspectWithJoin(
+        root,
+        machoSlice({ cpu, uuid: FIXTURE_UUID, textVmaddr: 0x100000000n }),
+        { arch: recorded },
+      );
+      expect(report.join.slices).toMatchObject([{ arch: sliceArch }]);
+      expect(report.join.image_matches).toEqual([
+        expect.objectContaining({
+          recorded_arch: recorded,
+          slice_arch: sliceArch,
+        }),
+      ]);
+      expect(report.join.frames[0]).toMatchObject({
+        status: "joined",
+        static_address: { decimal: "4294968120", hex: "0x100000338" },
+      });
+    },
+  );
+
+  it.each([
+    { recorded: "arm64", cpu: ARM64E, sliceArch: "arm64e" },
+    { recorded: "arm64e", cpu: ARM64_V8, sliceArch: "arm64v8" },
+    { recorded: "arm64", cpu: ARM64E_X1, sliceArch: "arm64e.x1" },
+    { recorded: "arm64e.x1", cpu: ARM64, sliceArch: "arm64" },
+  ])(
+    "still refuses a $recorded report against a $sliceArch slice of another family",
+    async ({ recorded, cpu, sliceArch }) => {
+      const root = await createTestTempDirectory("rea-ips-family-cross-");
+      const report = await inspectWithJoin(
+        root,
+        machoSlice({ cpu, uuid: FIXTURE_UUID, textVmaddr: 0x100000000n }),
+        { arch: recorded },
+      );
+      expect(report.join.image_matches).toEqual([]);
+      expect(report.join.frames[0]).toMatchObject({ status: "unjoined" });
+      expect(report.join.limitations.join(" ")).toContain(
+        `does not match ${sliceArch}`,
+      );
+    },
+  );
+
+  it("keeps an exact recorded subtype from claiming a same-family slice", async () => {
+    const root = await createTestTempDirectory("rea-ips-family-exact-");
+    const report = await inspectWithJoin(
+      root,
+      machoSlice({ cpu: ARM64, uuid: FIXTURE_UUID, textVmaddr: 0x100000000n }),
+      { arch: "arm64v8" },
+    );
+    expect(report.join.image_matches).toEqual([]);
+    expect(report.join.frames[0]).toMatchObject({ status: "unjoined" });
+  });
+
+  it("joins an exact recorded subtype beside an unrelated unknown-UUID slice", async () => {
+    const root = await createTestTempDirectory("rea-ips-family-exact-fat-");
+    const report = await inspectWithJoin(
+      root,
+      fatImage([
+        { cpu: ARM64_V8, uuid: FIXTURE_UUID, textVmaddr: 0x100000000n },
+        { cpu: ARM64, uuid: null, textVmaddr: 0x200000000n },
+      ]),
+      { arch: "arm64v8" },
+    );
+    expect(report.join.image_matches).toEqual([
+      expect.objectContaining({
+        recorded_arch: "arm64v8",
+        slice_index: 0,
+        slice_arch: "arm64v8",
+      }),
+    ]);
+    expect(report.join.frames[0]).toMatchObject({ status: "joined" });
+  });
 });
 
 describe("Apple IPS rejected joins", () => {

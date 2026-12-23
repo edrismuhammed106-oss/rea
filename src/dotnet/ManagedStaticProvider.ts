@@ -6,9 +6,12 @@ import {
   type CapabilityDescriptor,
   type ExecutionOptions,
   type ProviderIdentity,
-} from "../application/AnalysisProvider.js";
-import { ArtifactReaderFailure } from "../artifacts/ArtifactReader.js";
-import { ArtifactResourceScope } from "../artifacts/ArtifactResourceScope.js";
+} from "../ports/AnalysisProvider.js";
+import { invariantViolation } from "../domain/internalInvariant.js";
+import {
+  ArtifactReaderFailure,
+  ArtifactResourceScope,
+} from "../resources/index.js";
 import { managedStaticCapabilities } from "./ManagedStaticProviderMetadata.js";
 import { MANAGED_STATIC_PROVIDER } from "../domain/investigationProviders.js";
 import {
@@ -20,9 +23,10 @@ import {
 import { AnalysisError } from "../domain/analysisErrorBase.js";
 import type { BinaryTarget } from "../domain/binaryTargetTypes.js";
 import {
-  AnalysisCancelledError,
   AnalysisCapabilityUnavailableError,
-  AnalysisUnsupportedTargetError,
+  cancelledBy,
+  isAborted,
+  unsupportedTarget,
 } from "../domain/analysisErrorCore.js";
 import { ProviderAdapterError } from "../domain/providerAdapterError.js";
 import { ProviderCleanupError } from "../domain/providerCleanupError.js";
@@ -38,7 +42,7 @@ import { inspectManagedArtifactBytes } from "./ManagedArtifactInspector.js";
 import { inspectManagedMembersBytes } from "./ManagedMemberInspector.js";
 import { inspectManagedNativeBoundariesBytes } from "./ManagedNativeBoundaryInspector.js";
 import { RegularFileCleanupFailure } from "../filesystem/OwnedRegularFile.js";
-import { managedInspectionInputFailure } from "./ManagedReaderFailure.js";
+import { managedInspectionTargetFailure } from "../domain/managed/managedReaderFailure.js";
 import { analysisInputErrorFromIssues } from "../domain/inputIssueProjection.js";
 import type { z } from "zod";
 import {
@@ -47,8 +51,8 @@ import {
   readManagedSnapshot,
   verifyManagedSourceIdentity,
 } from "./ManagedSnapshot.js";
+import { errorMessage } from "../kernel/errorMessage.js";
 
-/** Execution-free managed PE/CLI auxiliary provider. */
 export class ManagedStaticProvider implements AnalysisProvider {
   readonly #capabilities: readonly CapabilityDescriptor[] =
     managedStaticCapabilities();
@@ -87,13 +91,12 @@ class ManagedStaticClient implements AnalysisClient {
           "Operation is not implemented by the managed static provider.",
         ),
       );
-    // A non-PE target is outside this operation's formats, not a missing
-    // provider capability; the unimplemented-operation refusal above is.
     if (this.target.format !== "pe")
       return err(
-        new AnalysisUnsupportedTargetError(
+        unsupportedTarget(
           operation,
           this.target.path,
+          this.target.format,
           `Managed static triage requires a PE target; observed ${this.target.format}.`,
         ),
       );
@@ -118,12 +121,8 @@ class ManagedStaticClient implements AnalysisClient {
           ? {}
           : { maxBytes: input.data.max_snapshot_bytes }),
       };
-      if (options?.signal?.aborted === true)
-        return err(
-          new AnalysisCancelledError(operation, {
-            cause: options.signal.reason,
-          }),
-        );
+      if (isAborted(options?.signal))
+        return err(cancelledBy(operation, options.signal));
       const snapshot = this.#snapshotBytes;
       const observed =
         snapshot === undefined
@@ -145,7 +144,7 @@ class ManagedStaticClient implements AnalysisClient {
       if (!admitted.ok) return admitted;
       const bytes = snapshot ?? observed.bytes;
       if (bytes === undefined)
-        throw new TypeError("Managed snapshot bytes are unavailable");
+        throw invariantViolation("Managed snapshot bytes are unavailable");
       this.#snapshotBytes = bytes;
       const result = inspectManagedOperation(
         operation,
@@ -165,18 +164,14 @@ class ManagedStaticClient implements AnalysisClient {
       if (isCleanupFailure(cause))
         return err(this.#cleanupError(operation, cause));
       if (cause instanceof AnalysisError) return err(cause);
-      if (options?.signal?.aborted === true)
-        return err(
-          new AnalysisCancelledError(operation, {
-            cause: options.signal.reason,
-          }),
-        );
-      const inputFailure = managedInspectionInputFailure(
+      if (isAborted(options?.signal))
+        return err(cancelledBy(operation, options.signal));
+      const targetFailure = managedInspectionTargetFailure(
         operation,
         this.target.path,
         cause,
       );
-      if (inputFailure !== undefined) return err(inputFailure);
+      if (targetFailure !== undefined) return err(targetFailure);
       return err(
         new ProviderAdapterError(MANAGED_STATIC_PROVIDER.id, operation, {
           cause,
@@ -204,9 +199,7 @@ class ManagedStaticClient implements AnalysisClient {
       MANAGED_STATIC_PROVIDER.id,
       cleanup?.resources ?? [this.target.path],
       {
-        reason:
-          cleanup?.reason ??
-          (cause instanceof Error ? cause.message : String(cause)),
+        reason: cleanup?.reason ?? errorMessage(cause),
       },
       { cause, operation },
     );

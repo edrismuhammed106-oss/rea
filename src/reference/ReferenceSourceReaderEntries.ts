@@ -1,13 +1,22 @@
+import { isAborted } from "../domain/analysisErrorCore.js";
+import { sameFileStatStamp } from "../filesystem/FileStatStamp.js";
+import { decodeStrictUtf8 } from "../domain/strictUtf8.js";
 import type { BigIntStats, Dir, Dirent } from "node:fs";
 import { opendir, readlink, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
-import { ArtifactReaderFailure } from "../artifacts/ArtifactReader.js";
-import type { ArtifactCleanupAttempt } from "../artifacts/ArtifactResourceScope.js";
+import {
+  ArtifactReaderFailure,
+  type ArtifactCleanupAttempt,
+} from "../resources/index.js";
 import { OwnedDirectoryHandle } from "../filesystem/OwnedDirectoryHandle.js";
 import {
   absoluteCallerPath,
   appendCallerPath,
 } from "../filesystem/callerPath.js";
+import {
+  appendCleanupObservation,
+  type AnalysisCleanupObservation,
+} from "../domain/analysisErrorBase.js";
 import { err, ok } from "../domain/result.js";
 
 import {
@@ -23,19 +32,19 @@ import { pathFromRoot } from "./ReferenceSourceReaderPaths.js";
 import { readStableFile } from "./ReferenceSourceReaderFile.js";
 import { decodeDirectoryEntryName } from "../filesystem/decodeDirectoryEntryName.js";
 import {
-  isAborted,
-  sameFile,
   validateDirectory,
   bigLstat,
 } from "./ReferenceSourceReaderValidate.js";
 import type {
-  PendingDirectory,
   ReferenceSourceEntry,
   ReferenceSourceExclusionKind,
   ReferenceSourceFailureCode,
   ReferenceSourceResult,
-  TraversalState,
 } from "./ReferenceSourceReaderTypes.js";
+import type {
+  PendingDirectory,
+  TraversalState,
+} from "./ReferenceSourceReaderTraversal.js";
 
 const recordDirectoryFailure = (
   state: TraversalState,
@@ -59,16 +68,48 @@ const recordDirectoryFailure = (
     );
 };
 
+const OBSERVATION_WINDOW = 4;
+
+const ahead = <T>(observation: Promise<T>): Promise<T> => {
+  observation.catch(() => undefined);
+  return observation;
+};
+
+export const prefetchDirectoryValidations = (state: TraversalState): void => {
+  const { pending } = state;
+  for (
+    let index = pending.length - 1;
+    index >= Math.max(0, pending.length - OBSERVATION_WINDOW) &&
+    state.openingLookups < OBSERVATION_WINDOW;
+    index -= 1
+  ) {
+    const directory = pending[index]!;
+    if (directory.validation !== undefined) continue;
+    state.openingLookups += 1;
+    directory.validation = ahead(
+      validateDirectory(
+        state.root,
+        state.rootIdentity,
+        directory.path,
+        state.signal,
+      ).finally(() => {
+        state.openingLookups -= 1;
+      }),
+    );
+  }
+};
+
 export const traverseDirectory = async (
   state: TraversalState,
   current: PendingDirectory,
 ): Promise<ReferenceSourceResult<undefined>> => {
-  const before = await validateDirectory(
-    state.root,
-    state.rootIdentity,
-    current.path,
-    state.signal,
-  );
+  const before = await (current.validation ??
+    validateDirectory(
+      state.root,
+      state.rootIdentity,
+      current.path,
+      state.signal,
+    ));
   if (!before.ok) {
     recordDirectoryFailure(
       state,
@@ -85,6 +126,9 @@ export const traverseDirectory = async (
   const directories: PendingDirectory[] = [];
   let readFailure: FilesystemFailureDetail | undefined;
   let readFailureCause: { readonly value: unknown } | undefined;
+  // A cancelled entry can still own a failed close. Resetting the traversal
+  // result must not drop that remaining resource.
+  let retainedCleanup: AnalysisCleanupObservation | undefined;
   const recordReadFailure = (
     detail: FilesystemFailureDetail,
   ): FilesystemFailureDetail => {
@@ -101,9 +145,6 @@ export const traverseDirectory = async (
   let firstUnrepresentableNameHex: string | undefined;
   let handle: Dir | undefined;
   try {
-    // Preserve directory-entry identity until UTF-8 validity is established.
-    // Node's opendir accepts this byte-preserving encoding; @types/node's
-    // OpenDirOptions currently narrows it to text encodings.
     handle = await opendir(current.path, {
       encoding: "buffer" as BufferEncoding,
     });
@@ -116,43 +157,84 @@ export const traverseDirectory = async (
     const owner = new OwnedDirectoryHandle(handle);
     let result: ReferenceSourceResult<undefined> = ok(undefined);
     let cleanup: ArtifactCleanupAttempt;
+    const listed: { readonly name: string; readonly metadata: Metadata }[] = [];
+    let listingComplete = false;
+    let listingFailure:
+      | {
+          readonly detail: FilesystemFailureDetail;
+          readonly cause?: { readonly value: unknown };
+        }
+      | undefined;
     try {
-      // A directory that cannot be opened retains its ordinary partial-entry
-      // failure; only an opened directory needs policy before enumeration.
       result = isAborted(state.signal)
         ? err(cancelled(state.signal))
         : ((await state.beforeDirectory?.(
             pathFromRoot(state.root, current.path),
           )) ?? ok(undefined));
-      if (result.ok && isAborted(state.signal))
-        result = err(cancelled(state.signal));
-      while (result.ok) {
-        let child: Dirent | null;
-        try {
-          child = await handle.read();
-        } catch (cause: unknown) {
-          readFailureCause = { value: cause };
-          if (current.path === state.root)
-            state.rootFailureCause = readFailureCause;
-          readFailure = recordReadFailure(directoryReadFailure(cause));
-          break;
-        }
-        if (child === null) break;
-        if (!Buffer.isBuffer(child.name)) {
-          readFailure = recordReadFailure({
-            message: "Directory entry name was not returned as raw bytes",
+      while (result.ok && !isAborted(state.signal)) {
+        while (
+          !listingComplete &&
+          listed.length < OBSERVATION_WINDOW &&
+          !isAborted(state.signal)
+        ) {
+          let child: Dirent | null;
+          try {
+            child = await handle.read();
+          } catch (cause: unknown) {
+            listingFailure = {
+              detail: directoryReadFailure(cause),
+              cause: { value: cause },
+            };
+            listingComplete = true;
+            break;
+          }
+          if (child === null) {
+            listingComplete = true;
+            break;
+          }
+          if (!Buffer.isBuffer(child.name)) {
+            listingFailure = {
+              detail: {
+                message: "Directory entry name was not returned as raw bytes",
+              },
+            };
+            listingComplete = true;
+            break;
+          }
+          const decoded = decodeDirectoryEntryName(child.name);
+          if (decoded.kind === "unrepresentable") {
+            unrepresentableNameCount += 1;
+            firstUnrepresentableNameHex ??= decoded.rawHex;
+            continue;
+          }
+          listed.push({
+            name: decoded.name,
+            metadata: ahead(readMetadata(join(current.path, decoded.name))),
           });
-          break;
         }
-        const decoded = decodeDirectoryEntryName(child.name);
-        if (decoded.kind === "unrepresentable") {
-          unrepresentableNameCount += 1;
-          firstUnrepresentableNameHex ??= decoded.rawHex;
-          continue;
-        }
-        result = await processEntry(state, current, decoded.name, directories);
+        const next = listed.shift();
+        if (next === undefined) break;
+        result = await processEntry(
+          state,
+          current,
+          next.name,
+          next.metadata,
+          directories,
+        );
+      }
+      if (
+        listingFailure !== undefined &&
+        (result.ok || result.error.code === "cancelled")
+      ) {
+        retainedCleanup = result.ok ? undefined : result.error.cleanup;
+        result = ok(undefined);
+        readFailureCause = listingFailure.cause;
+        if (current.path === state.root && readFailureCause !== undefined)
+          state.rootFailureCause = readFailureCause;
+        readFailure = recordReadFailure(listingFailure.detail);
       }
     } finally {
+      await Promise.allSettled(listed.map(({ metadata }) => metadata));
       cleanup = await state.resources.release({
         kind: "directory-handle",
         handle: owner,
@@ -164,7 +246,7 @@ export const traverseDirectory = async (
         cleanup.cause,
         current.path,
       );
-      const previous = result.ok ? undefined : result.error.cleanup;
+      const previous = result.ok ? retainedCleanup : result.error.cleanup;
       const primary = result.ok
         ? readFailure !== undefined
           ? {
@@ -185,15 +267,7 @@ export const traverseDirectory = async (
         : result.error;
       return err({
         ...primary,
-        cleanup:
-          previous === undefined
-            ? observation
-            : {
-                reason: `${previous.reason}; ${observation.reason}`,
-                resources: [
-                  ...new Set([...previous.resources, ...observation.resources]),
-                ],
-              },
+        cleanup: appendCleanupObservation(previous, observation),
         cause: Object.hasOwn(primary, "cause") ? primary.cause : cleanup.cause,
       });
     }
@@ -201,51 +275,59 @@ export const traverseDirectory = async (
   }
   if (readFailure !== undefined) {
     scheduleObservedDirectories(state, directories);
-    return isAborted(state.signal)
-      ? err({
-          ...failure("io", readFailure.localDiagnostic ?? readFailure.message),
-          ...(readFailureCause === undefined
-            ? {}
-            : { cause: readFailureCause.value }),
-        })
+    const directoryFailure = {
+      ...failure("io", readFailure.localDiagnostic ?? readFailure.message),
+      ...(readFailureCause === undefined
+        ? {}
+        : { cause: readFailureCause.value }),
+      ...(retainedCleanup === undefined ? {} : { cleanup: retainedCleanup }),
+    };
+    return isAborted(state.signal) || retainedCleanup !== undefined
+      ? err(directoryFailure)
       : ok(undefined);
   }
   if (isAborted(state.signal)) return err(cancelled(state.signal));
-  const after = await validateDirectory(
+  const settled = validateDirectory(
     state.root,
     state.rootIdentity,
     current.path,
     state.signal,
-  );
-  if (!after.ok || !sameFile(before.stats, after.stats)) {
-    recordDirectoryFailure(
-      state,
-      current.path,
-      after.ok ? "changed" : after.code,
-      after.ok ? "Directory changed while it was read" : after.message,
-      after.ok ? undefined : after.localDiagnostic,
-    );
-    scheduleObservedDirectories(state, directories);
-    return isAborted(state.signal)
-      ? err(cancelled(state.signal))
-      : ok(undefined);
-  }
-  if (isAborted(state.signal)) return err(cancelled(state.signal));
-  if (unrepresentableNameCount > 0) {
-    recordDirectoryFailure(
-      state,
-      current.path,
-      "unsupported",
-      `Directory contains ${String(unrepresentableNameCount)} entry name(s) that are not valid UTF-8; no filesystem operations were performed for them. First raw basename bytes: ${firstUnrepresentableNameHex ?? "unknown"}.`,
-    );
-  } else if (current.path !== state.root)
-    state.entries.push({
-      status: "read",
-      kind: "directory",
-      path: pathFromRoot(state.root, current.path),
-    });
+  ).then((after) => {
+    if (!after.ok || !sameFileStatStamp(before.stats, after.stats))
+      recordDirectoryFailure(
+        state,
+        current.path,
+        after.ok ? "changed" : after.code,
+        after.ok ? "Directory changed while it was read" : after.message,
+        after.ok ? undefined : after.localDiagnostic,
+      );
+    else if (isAborted(state.signal)) return;
+    else if (unrepresentableNameCount > 0)
+      recordDirectoryFailure(
+        state,
+        current.path,
+        "unsupported",
+        `Directory contains ${String(unrepresentableNameCount)} entry name(s) that are not valid UTF-8; no filesystem operations were performed for them. First raw basename bytes: ${firstUnrepresentableNameHex ?? "unknown"}.`,
+      );
+    else if (current.path !== state.root)
+      state.entries.push({
+        status: "read",
+        kind: "directory",
+        path: pathFromRoot(state.root, current.path),
+      });
+  });
   scheduleObservedDirectories(state, directories);
-  return { ok: true, value: undefined };
+  state.settling.push(ahead(settled));
+  if (state.settling.length > OBSERVATION_WINDOW) await state.settling.shift();
+  return ok(undefined);
+};
+
+export const settleDirectoryAdmissions = async (
+  state: TraversalState,
+): Promise<void> => {
+  const settled = await Promise.allSettled(state.settling.splice(0));
+  const thrown = settled.find((outcome) => outcome.status === "rejected");
+  if (thrown !== undefined) throw thrown.reason;
 };
 
 const scheduleObservedDirectories = (
@@ -261,12 +343,12 @@ const directoryReadFailure = (cause: unknown): FilesystemFailureDetail => {
   return detail;
 };
 
-const readMetadata = async (
-  path: string,
-): Promise<
+type Metadata = Promise<
   | { readonly ok: true; readonly value: BigIntStats }
   | ({ readonly ok: false } & FilesystemFailureDetail)
-> => {
+>;
+
+const readMetadata = async (path: string): Metadata => {
   try {
     return { ok: true, value: await bigLstat(path) };
   } catch (cause: unknown) {
@@ -283,13 +365,12 @@ const processEntry = async (
   state: TraversalState,
   current: PendingDirectory,
   name: string,
+  metadataLookup: Metadata,
   directories: PendingDirectory[],
 ): Promise<ReferenceSourceResult<undefined>> => {
-  if (isAborted(state.signal))
-    return { ok: false, error: cancelled(state.signal) };
   const absolute = join(current.path, name);
   const path = pathFromRoot(state.root, absolute);
-  const metadata = await readMetadata(absolute);
+  const metadata = await metadataLookup;
   if (!metadata.ok) {
     const excluded = applyExclusion(state.shouldExclude, path, "unknown");
     if (!excluded.ok)
@@ -405,7 +486,6 @@ const processFileEntry = async (
   return ok(undefined);
 };
 
-/** Bracket target observation with the symlink identity captured at enumeration. */
 export const readStableSymlinkTarget = async (
   absolute: string,
   path: string,
@@ -416,14 +496,14 @@ export const readStableSymlinkTarget = async (
   try {
     const before = await bigLstat(absolute);
     if (isAborted(signal)) return cancelledSymlink(path);
-    if (!before.isSymbolicLink() || !sameFile(expected, before))
+    if (!before.isSymbolicLink() || !sameFileStatStamp(expected, before))
       return changedSymlink(path);
     const observed = await readTarget();
     if (observed.status === "failed") return observed;
     if (isAborted(signal)) return cancelledSymlink(path);
     const after = await bigLstat(absolute);
     if (isAborted(signal)) return cancelledSymlink(path);
-    if (!after.isSymbolicLink() || !sameFile(expected, after))
+    if (!after.isSymbolicLink() || !sameFileStatStamp(expected, after))
       return changedSymlink(path);
     return observed;
   } catch (cause: unknown) {
@@ -464,24 +544,15 @@ const readSymlinkTarget = async (
 ): Promise<ReferenceSourceEntry> => {
   let rawTarget: Buffer;
   try {
-    // Keep the symlink's source bytes until UTF-8 validity is known. The
-    // default string encoding can alias an invalid target with a real U+FFFD
-    // sibling during the subsequent path lookup.
     rawTarget = await readlink(absolute, { encoding: "buffer" });
   } catch (cause: unknown) {
-    // POSIX readlink reports EINVAL when the observed link became a non-link.
-    // Keep this classification at the syscall, rather than hiding EINVAL from
-    // unrelated metadata or target-resolution operations.
     if (cause instanceof Error && Reflect.get(cause, "code") === "EINVAL")
       return changedSymlink(path);
     throw cause;
   }
   let target: string;
   try {
-    target = new TextDecoder("utf-8", {
-      fatal: true,
-      ignoreBOM: true,
-    }).decode(rawTarget);
+    target = decodeStrictUtf8(rawTarget, "preserve");
   } catch {
     return entryFailure(
       path,
@@ -493,10 +564,6 @@ const readSymlinkTarget = async (
   const nativeTarget = absoluteCallerPath(target, { cwd: dirname(absolute) });
   let canonicalTarget: string;
   try {
-    // The filesystem resolves parent segments after following symlinks. A
-    // lexical containment check can both select a decoy and misclassify scope.
-    // realpath can collapse file/.. on some hosts even though native lookup
-    // rejects that traversal, so establish existence through stat first.
     await stat(nativeTarget);
     canonicalTarget = await realpath(nativeTarget);
   } catch (cause: unknown) {
@@ -521,7 +588,6 @@ const readSymlinkTarget = async (
   };
 };
 
-/** Preserve the native spelling when a missing parent prevents canonical lookup. */
 const missingSymlinkPath = async (
   root: string,
   target: string,
@@ -556,9 +622,6 @@ const applyExclusion = (
   try {
     return { ok: true, value: shouldExclude?.(path, kind) === true };
   } catch (cause: unknown) {
-    // Exclusion predicates are caller-supplied; a throwing predicate fails
-    // closed and the caller-visible `{ ok: false }` preserves the rejection
-    // without propagating an arbitrary predicate cause.
     void cause;
     return { ok: false };
   }

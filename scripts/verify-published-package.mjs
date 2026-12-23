@@ -1,7 +1,7 @@
+import { packageVerifierHomeEnvironment } from "./verify-package-home.mjs";
 import { createPackageVerifierCommands } from "./lib/verify-package-commands.mjs";
 import { withVerifierCleanup } from "./lib/verifier-cleanup.mjs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -13,28 +13,32 @@ import {
   verifyInstalledCanaryPackage,
 } from "./lib/release-package-canary.mjs";
 import { completeVerifierRun, createVerifierRun } from "./lib/verifier-run.mjs";
+import { VerifierFixture } from "./lib/verifier-fixture.mjs";
 
 const verifierRun = createVerifierRun();
 
-const version = process.argv[2];
+const [version, mode, ...extra] = process.argv.slice(2);
 if (
   typeof version !== "string" ||
   valid(version) !== version ||
-  process.argv.length !== 3
+  (mode !== undefined && mode !== "--recovery") ||
+  extra.length > 0
 )
-  throw new Error("Usage: node scripts/verify-published-package.mjs <version>");
+  throw new Error(
+    "Usage: node scripts/verify-published-package.mjs <version> [--recovery]",
+  );
 
-const canaryRoot = await mkdtemp(join(tmpdir(), "rea-published-canary-"));
+const fixture = await VerifierFixture.open({
+  prefix: "rea-published-canary-",
+  private: false,
+});
+const canaryRoot = fixture.path;
 const serverEnvironment = {
   ...process.env,
   npm_config_cache: join(canaryRoot, "npm-cache"),
 };
-delete serverEnvironment.HOPPER_TARGET_PATH;
 const commands = await createPackageVerifierCommands({
-  workspace: {
-    path: canaryRoot,
-    close: () => rm(canaryRoot, { recursive: true, force: true }),
-  },
+  workspace: { path: canaryRoot, close: () => fixture.release() },
 });
 let surface;
 let update;
@@ -55,6 +59,7 @@ await withVerifierCleanup(async () => {
     version,
     canaryRoot,
     updaterRoot: publishedRoot,
+    allowSuperseded: mode === "--recovery",
   });
 }, [() => commands.close()]);
 process.stdout.write(
@@ -65,29 +70,17 @@ async function verifyPublishedUpdate({
   version: targetVersion,
   canaryRoot,
   updaterRoot,
+  allowSuperseded,
 }) {
   const updateVersion = stableUpdateVersion(
     targetVersion,
     await readNpmRelease(targetVersion),
+    { allowSuperseded },
   );
   const prefix = join(canaryRoot, "update-prefix");
   const home = join(canaryRoot, "update-home");
   const environment = {
-    ...process.env,
-    HOME: home,
-    USERPROFILE: home,
-    APPDATA: join(home, "AppData", "Roaming"),
-    LOCALAPPDATA: join(home, "AppData", "Local"),
-    CLAUDE_CONFIG_DIR: home,
-    CODEX_HOME: join(home, ".codex"),
-    COPILOT_HOME: join(home, ".copilot"),
-    GROK_HOME: join(home, ".grok"),
-    SAND_DATA_ROOT: join(home, ".grokbot"),
-    OMP_PROFILE: undefined,
-    PI_CODING_AGENT_DIR: undefined,
-    PI_CONFIG_DIR: undefined,
-    PI_PROFILE: undefined,
-    XDG_CONFIG_HOME: join(home, ".config"),
+    ...packageVerifierHomeEnvironment(home, process.env),
     OPENCODE_CONFIG: join(home, ".config", "opencode", "opencode.json"),
     npm_config_cache: join(canaryRoot, "npm-cache"),
     npm_config_prefix: prefix,
@@ -124,8 +117,6 @@ async function verifyPublishedUpdate({
       maxBuffer: 16 * 1024 * 1024,
     })
   ).stdout.trim();
-  // Older releases may predate the update command. Exercise the new published
-  // updater's production workflow against that real previous installation.
   const harness = join(canaryRoot, "update.mjs");
   await writeFile(
     harness,

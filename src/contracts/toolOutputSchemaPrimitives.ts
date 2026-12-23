@@ -1,3 +1,4 @@
+import { nativeSegmentListSchema } from "../domain/native/nativeSegments.js";
 import { procedureInfoSchema } from "../domain/native/procedureInfo.js";
 import { z } from "zod";
 import { providerReleaseVerificationSchema } from "../domain/providerReleaseVerification.js";
@@ -18,25 +19,27 @@ import {
 import {
   PROVIDER_FAILURE_STAGES,
   PROVIDER_OPERATION_STATES,
+  PROVIDER_REQUEST_CALLER_STATES,
   PROVIDER_RETRY_ACTIONS,
 } from "../domain/providerOperationHealth.js";
 import {
   objcClassDiscoveryCoverageSchema,
   objcClassImportIdentitySchema,
+  objcClassListCoverageSchema,
 } from "../domain/native/objcSwiftMetadata.js";
-import { BINARY_SESSION_SUMMARY_OMITTED_FIELDS } from "./sessionStatusContract.js";
+import {
+  BINARY_SESSION_SUMMARY_OMITTED_FIELDS,
+  providerSessionResetSchema,
+} from "./sessionStatusContract.js";
 
-/** Specialize the single normalized result inside a complete Evidence record. */
 export const evidenceResultOf = <Schema extends z.ZodType>(schema: Schema) =>
   z
     .strictObject({ ...evidenceSchema.shape, normalized_result: schema })
     .superRefine(validateAnalysisProfileProvider);
 
-/** Wrap a lifecycle result while preserving its exact schema type. */
 export const lifecycleResultOf = <Schema extends z.ZodType>(schema: Schema) =>
   z.object({ result: schema });
 
-/** Resolve a required named output schema or reject contract drift. */
 export const requireOutputSchema = <
   Schemas extends Readonly<Record<string, z.ZodObject>>,
   Name extends keyof Schemas & string,
@@ -50,7 +53,6 @@ export const requireOutputSchema = <
   return schema;
 };
 
-/** The readiness owner's repair instruction; never the failure description. */
 const providerRemediation = z.string().min(1);
 
 const nativeValueFlowDeclaration = z.discriminatedUnion("status", [
@@ -90,6 +92,7 @@ const providerCapabilityFacts = {
   limitations: z.array(z.string()),
   native_value_flow: nativeValueFlowDeclaration.exactOptional(),
   independent_decompile: z.literal(true).exactOptional(),
+  call_destination_decompile: z.literal(true).exactOptional(),
 };
 
 export const providerCapability = z.discriminatedUnion("available", [
@@ -110,7 +113,6 @@ export const providerCapability = z.discriminatedUnion("available", [
 ]);
 export type ProviderCapability = z.output<typeof providerCapability>;
 
-/** Listed effects are true; all other members of this closed vocabulary are false. */
 export const PROVIDER_EFFECT_NAMES = Object.keys(
   providerCapabilityFacts.effects.shape,
 ) as (keyof z.output<typeof providerCapabilityFacts.effects>)[];
@@ -127,6 +129,8 @@ const providerCapabilityGroupFacts = {
   limitations: z.array(z.string()),
   native_value_flow: nativeValueFlowDeclaration.exactOptional(),
   independent_decompile: providerCapabilityFacts.independent_decompile,
+  call_destination_decompile:
+    providerCapabilityFacts.call_destination_decompile,
 };
 
 const providerCapabilityGroup = z.discriminatedUnion("available", [
@@ -146,7 +150,6 @@ const providerCapabilityGroup = z.discriminatedUnion("available", [
   }),
 ]);
 
-/** Shared limitations precede each group's suffix, preserving exact source order. */
 export const providerCapabilitySet = z.strictObject({
   provider: providerIdentity,
   shared_limitations: z.array(z.string()),
@@ -154,7 +157,6 @@ export const providerCapabilitySet = z.strictObject({
 });
 export type ProviderCapabilitySet = z.output<typeof providerCapabilitySet>;
 
-/** Decode one status scope without losing provider identity or limitation order. */
 export const expandProviderCapabilities = (
   sets: readonly ProviderCapabilitySet[],
 ): readonly (ProviderCapability & {
@@ -171,6 +173,9 @@ export const expandProviderCapabilities = (
           ...(group.independent_decompile === undefined
             ? {}
             : { independent_decompile: group.independent_decompile }),
+          ...(group.call_destination_decompile === undefined
+            ? {}
+            : { call_destination_decompile: group.call_destination_decompile }),
           available: group.available,
           reason: group.reason,
           availability_code: group.availability_code,
@@ -224,6 +229,10 @@ const processLineageObservation = z.discriminatedUnion("status", [
 const analysisRun = z
   .object({
     run_id: z.string().uuid(),
+    provider_session_resets: z
+      .array(providerSessionResetSchema)
+      .min(1)
+      .exactOptional(),
     process_lineage: z.discriminatedUnion("status", [
       z.object({ status: z.literal("not_observed") }),
       z.object({
@@ -249,7 +258,7 @@ export const analysisActivity = z.object({
           request_id: z.int().min(1),
           operation: z.string().min(1),
           elapsed_ms: z.int().min(0),
-          caller_state: z.enum(["waiting", "cancelled"]),
+          caller_state: z.enum(PROVIDER_REQUEST_CALLER_STATES),
         })
         .nullable(),
       queued_requests: z.int().min(0),
@@ -344,7 +353,6 @@ const providerTargetSupport = z.discriminatedUnion("status", [
   }),
 ]);
 
-/** Where a selected provider's choice came from; never a priority or fallback. */
 const analysisProviderSelectionSource = z.enum([
   "request",
   "environment",
@@ -360,7 +368,6 @@ const providerSelectionRejection = z.object({
   diagnostics: jsonObjectSchema,
 });
 
-/** Complete candidate facts, including provider-owned diagnostics and capability sets. */
 export const analysisProviderCandidate = z.object({
   provider: providerIdentity,
   availability: providerAvailability,
@@ -371,7 +378,6 @@ export const analysisProviderCandidate = z.object({
   capabilities: z.array(providerCapabilitySet),
 });
 
-/** Summary candidate: the same status, code, reason and rejection codes without remediation, diagnostics or capabilities. */
 export const analysisProviderCandidateSummary = z.strictObject({
   provider: providerIdentity,
   availability: z.discriminatedUnion("status", [
@@ -396,20 +402,16 @@ export const analysisProviderCandidateSummary = z.strictObject({
   ),
 });
 
-const clientFeatureNameSchema = z.enum([
-  "elicitation_form",
-  "elicitation_url",
-  "roots",
-  "sampling",
-]);
+const clientFeatureAvailability = () =>
+  z.object({
+    elicitation_form: z.boolean(),
+    elicitation_url: z.boolean(),
+    roots: z.boolean(),
+    sampling: z.boolean(),
+  });
 
-/** Negotiated MCP client features that affect REA workflow availability. */
-export const clientFeatureAvailabilitySchema = z.object({
-  elicitation_form: z.boolean(),
-  elicitation_url: z.boolean(),
-  roots: z.boolean(),
-  sampling: z.boolean(),
-});
+export const clientFeatureAvailabilitySchema = clientFeatureAvailability();
+const clientFeatureNameSchema = clientFeatureAvailabilitySchema.keyof();
 export type ClientFeatureAvailability = z.infer<
   typeof clientFeatureAvailabilitySchema
 >;
@@ -545,7 +547,6 @@ const toolAvailabilityGroupOf = <Facts extends z.ZodRawShape>(facts: Facts) =>
     }),
   ]);
 
-/** Complete inventory with explicit inherited client requirements and enabled flags. */
 export const toolAvailabilityInventory = z.strictObject({
   client_requirements: toolAvailabilityFacts.client_requirements,
   groups: z.array(toolAvailabilityGroupOf(toolAvailabilityGroupFacts)),
@@ -554,11 +555,6 @@ export type ToolAvailabilityInventory = z.output<
   typeof toolAvailabilityInventory
 >;
 
-/**
- * Summary inventory: every tool name with its current availability, reason,
- * remediation, modes, and client requirements, grouped by those facts alone.
- * Static surface, effect, and annotation flags are omitted, not false.
- */
 export const toolAvailabilitySummaryInventory = z.strictObject({
   client_requirements: toolAvailabilityFacts.client_requirements,
   groups: z.array(toolAvailabilityGroupOf(toolAvailabilityStatusGroupFacts)),
@@ -567,7 +563,6 @@ export type ToolAvailabilitySummaryInventory = z.output<
   typeof toolAvailabilitySummaryInventory
 >;
 
-/** One tool's current availability without its static catalog flags. */
 export type ToolAvailabilitySummary = Omit<
   ToolAvailability,
   "surface" | "effects" | "annotations"
@@ -578,7 +573,6 @@ const isCompleteToolAvailabilityInventory = (
 ): inventory is ToolAvailabilityInventory =>
   inventory.groups.every((group) => "surface" in group);
 
-/** Expand the wire representation once at the consuming boundary. */
 export function expandToolAvailability(
   inventory: ToolAvailabilityInventory,
 ): readonly ToolAvailability[];
@@ -597,31 +591,32 @@ export function expandToolAvailability(
           group.client_requirements ?? inventory.client_requirements,
       })),
     );
-  return inventory.groups.flatMap((group) =>
-    group.names.map((name) =>
+  return inventory.groups.flatMap((group) => {
+    const effectSet = new Set(group.effects);
+    const annotationSet = new Set(group.annotations);
+    const effects = Object.fromEntries(
+      TOOL_EFFECT_NAMES.map((effect) => [effect, effectSet.has(effect)]),
+    );
+    const annotations = Object.fromEntries(
+      TOOL_ANNOTATION_NAMES.map((annotation) => [
+        annotation,
+        annotationSet.has(annotation),
+      ]),
+    );
+    const client_requirements =
+      group.client_requirements ?? inventory.client_requirements;
+    return group.names.map((name) =>
       toolAvailability.parse({
         ...group,
         name,
-        client_requirements:
-          group.client_requirements ?? inventory.client_requirements,
-        effects: Object.fromEntries(
-          TOOL_EFFECT_NAMES.map((effect) => [
-            effect,
-            group.effects.includes(effect),
-          ]),
-        ),
-        annotations: Object.fromEntries(
-          TOOL_ANNOTATION_NAMES.map((annotation) => [
-            annotation,
-            group.annotations.includes(annotation),
-          ]),
-        ),
+        client_requirements,
+        effects,
+        annotations,
       }),
-    ),
-  );
+    );
+  });
 }
 
-/** Session status facts shared by every detail level and session kind. */
 export const sessionProviderFacts = z
   .object({
     investigation: investigationStatisticsSchema,
@@ -647,13 +642,11 @@ export const sessionProviderFacts = z
         analysis_profile: analysisProfileSchema,
         release_verification: providerReleaseVerificationSchema.optional(),
       })
+      .describe(
+        "Binding for the active target. Fresh matching Hopper, Ghidra, IDA and Kuna observations retain this selection as provider_selection. Historical and replayed Evidence preserve their original metadata, including absence; REA-derived and other provider records are not attributed to this binding.",
+      )
       .nullable(),
-    client_features: z.object({
-      elicitation_form: z.boolean(),
-      elicitation_url: z.boolean(),
-      roots: z.boolean(),
-      sampling: z.boolean(),
-    }),
+    client_features: clientFeatureAvailability(),
     server_identity: z.object({
       package: z.object({
         name: z.string(),
@@ -701,11 +694,6 @@ export const sessionProviderFacts = z
   })
   .passthrough();
 
-/**
- * Fields whose shape `detail` selects. A summary must list what it omits and
- * carry only summary candidates and tool groups; complete detail must carry
- * diagnostics, candidate capabilities and static tool flags, and no omission list.
- */
 export const sessionStatusDetailShapes = [
   {
     detail: z.literal("summary"),
@@ -728,34 +716,7 @@ export const addressedEntry = z.object({
   address: z.string(),
   name: z.string(),
 });
-const unavailable = z.object({
-  available: z.literal(false),
-  reason: z.string(),
-});
-
-const availableMemoryPermissions = z.object({
-  available: z.literal(true),
-  source: z.literal("ghidra-memory-block"),
-});
-
-const memoryRegionOutput = z.object({
-  name: z.string(),
-  start: z.string(),
-  end: z.string(),
-  readable: z.boolean().nullable(),
-  writable: z.boolean().nullable(),
-  executable: z.boolean().nullable(),
-  permissions: z.union([unavailable, availableMemoryPermissions]),
-  provenance: z.enum(["hopper-public-python-api", "ghidra-memory-block"]),
-  address_space: z.string().optional(),
-  image_base: z.string().optional(),
-  initialized: z.boolean().optional(),
-  overlay: z.boolean().optional(),
-});
-
-export const segmentOutput = evidenceResultOf(
-  z.array(memoryRegionOutput.extend({ sections: z.array(memoryRegionOutput) })),
-);
+export const segmentOutput = evidenceResultOf(nativeSegmentListSchema);
 
 export const procedureInfoOutput = evidenceResultOf(procedureInfoSchema);
 
@@ -780,5 +741,15 @@ export const objcClassDiscoveryOutput = evidenceResultOf(
       }),
     ),
     identity_coverage: objcClassDiscoveryCoverageSchema,
+    class_list_coverage: objcClassListCoverageSchema,
+    file_declared_classes: z
+      .array(
+        z.strictObject({
+          name: z.string().min(1),
+          file_declared_address: z.string().min(1),
+        }),
+      )
+      .min(1)
+      .optional(),
   }),
 );

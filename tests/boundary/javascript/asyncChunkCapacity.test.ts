@@ -4,12 +4,11 @@ import { javascriptAsyncChunkCapacity } from "../../fixtures/javascriptAsyncChun
 import { analyzeJavaScriptStaticSource } from "../../fixtures/javascriptStaticAnalysis.js";
 
 it("retains a wide factory's async keys before normalizing the registration", () => {
-  // The forked boundary project preserves the default main-thread stack.
   const count = 130_000;
   const { source, factory } = javascriptAsyncChunkCapacity(count);
   const result = analyzeJavaScriptStaticSource(source);
   expect(result.parse_status).toBe("partial");
-  expect(result.analysis_coverage?.syntax).toEqual({
+  expect(result.analysis_coverage.syntax).toEqual({
     status: "complete",
     error_count: 0,
   });
@@ -38,4 +37,4 @@ it("retains a wide factory's async keys before normalizing the registration", ()
       end: { line: 1, column: start + factory.length },
     },
   });
-}, 30_000);
+});

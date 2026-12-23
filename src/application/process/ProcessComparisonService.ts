@@ -3,6 +3,7 @@ import { AnalysisError } from "../../domain/analysisErrorBase.js";
 import { AnalysisInputError } from "../../domain/analysisErrorCore.js";
 import { describeValidationFailure } from "../../domain/validationFailure.js";
 import { EvidenceIntegrityError } from "../../domain/evidenceErrors.js";
+import { validationIssueOptions } from "../../domain/evidenceValidation.js";
 import {
   PROCESS_COMPARISON_DIMENSIONS,
   type ProcessCaptureComparison,
@@ -16,6 +17,7 @@ import type { RecordUnknownInput } from "../../domain/residualUnknown.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import {
   parseProcessCaptureEvidence,
+  wrongWorkflowIssueFacts,
   type ProcessCaptureEvidenceFailure,
 } from "./ProcessEvidence.js";
 import {
@@ -28,7 +30,6 @@ interface ProcessComparisonExecution extends EvidenceWorkflowExecution {
   readonly unknown: RecordUnknownInput | undefined;
 }
 
-/** Shared exact-source selection and process-capture interpretation for CLI/MCP. */
 export const compareProcessEvidence = (
   input: unknown,
   lookup?: EvidenceLookup,
@@ -59,7 +60,6 @@ export const compareProcessEvidence = (
   });
 };
 
-/** Compare authenticated facts without reinterpreting or copying source carriers. */
 export const compareParsedProcessEvidence = (
   left: ParsedProcessCaptureEvidence,
   right: ParsedProcessCaptureEvidence,
@@ -89,7 +89,6 @@ export const compareParsedProcessEvidence = (
   }
 };
 
-/** Authenticate each selected capture before a caller admits its next source. */
 export const readProcessComparisonSource = (
   side: "left" | "right",
   value: unknown,
@@ -110,6 +109,8 @@ export const readProcessComparisonSource = (
       return err(
         new EvidenceIntegrityError(`${side} Evidence failed validation`, {
           cause: failure.cause,
+          side,
+          ...validationIssueOptions(failure.cause, []),
           userMessage: `The ${side} Evidence failed validation (${describeValidationFailure(failure.cause)}). Supply unmodified capture Evidence from capture_process_scenario.`,
         }),
       );
@@ -120,6 +121,7 @@ export const readProcessComparisonSource = (
             path: [side],
             reason: "invalid_value",
             message: `Expected process capture Evidence (operation ${failure.expected.operation}, predicate ${failure.expected.predicate}); the ${side} Evidence has operation ${failure.actual.operation} and predicate ${failure.actual.predicate}.`,
+            ...wrongWorkflowIssueFacts(failure),
           },
         ]),
       );
@@ -131,6 +133,8 @@ export const readProcessComparisonSource = (
           `${side} process capture failed validation`,
           {
             cause: failure.cause,
+            side,
+            ...validationIssueOptions(failure.cause, ["normalized_result"]),
             userMessage: `The ${side} Evidence has an invalid process capture result (${describeValidationFailure(failure.cause)}). Recreate the capture with capture_process_scenario.`,
           },
         ),
@@ -138,7 +142,6 @@ export const readProcessComparisonSource = (
   }
 };
 
-/** Report the same provider admission failure at both public adapters. */
 export const unsupportedProcessCaptureProvider = (
   side: "left" | "right",
   failure: Extract<
@@ -169,8 +172,6 @@ const comparisonUnknownInput = (
   const contradictory =
     comparison.status === "changed" &&
     parsed.left_evidence_id !== parsed.right_evidence_id;
-  // Unknown identity uses the question, not its supporting records. Bind the
-  // question to this comparison so distinct capture pairs and policies coexist.
   return {
     question: `${contradictory ? "Process captures disagree" : `Process comparison is ${comparison.status}`} across: ${differingScopes} (comparison ${parsed.comparison_evidence_id})`,
     severity: "high",

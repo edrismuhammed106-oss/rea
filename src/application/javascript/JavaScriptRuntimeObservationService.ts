@@ -1,11 +1,11 @@
-import type { ExecutionOptions } from "../AnalysisProvider.js";
-import type { JavaScriptRuntimeObservationPort } from "./JavaScriptRuntimeObservationPort.js";
+import type { ExecutionOptions } from "../../ports/AnalysisProvider.js";
+import type { JavaScriptRuntimeObservationPort } from "../../ports/javascript/JavaScriptRuntimeObservationPort.js";
 import { createJavaScriptRuntimeObservationEvidence } from "./JavaScriptRuntimeObservationEvidence.js";
 import type { Evidence } from "../../domain/evidence.js";
 import {
-  AnalysisCancelledError,
   AnalysisCapabilityUnavailableError,
   AnalysisOutputError,
+  cancelledBy,
 } from "../../domain/analysisErrorCore.js";
 import type { AnalysisError } from "../../domain/analysisErrorBase.js";
 import type {
@@ -23,7 +23,6 @@ import {
   javascriptRuntimeTargetListSchema,
 } from "../../domain/javascript/javascriptRuntimeObservation.js";
 
-/** List targets exposed by the explicitly selected loopback Inspector. */
 export const listJavaScriptRuntimeTargets = async (
   provider: JavaScriptRuntimeObservationPort | undefined,
   input: ListJavaScriptRuntimeTargetsInput,
@@ -32,11 +31,7 @@ export const listJavaScriptRuntimeTargets = async (
   const ready = requireProvider(provider, "list_javascript_runtime_targets");
   if (!ready.ok) return ready;
   if (options.signal?.aborted)
-    return err(
-      new AnalysisCancelledError("list_javascript_runtime_targets", {
-        cause: options.signal.reason,
-      }),
-    );
+    return err(cancelledBy("list_javascript_runtime_targets", options.signal));
   const result = await ready.value.listTargets(input, options);
   if (!result.ok) return result;
   const report = javascriptRuntimeTargetListSchema.safeParse(result.value);
@@ -57,7 +52,6 @@ export const listJavaScriptRuntimeTargets = async (
   );
 };
 
-/** Observe one attach-only Inspector target selected by the request. */
 export const observeJavaScriptRuntime = async (
   provider: JavaScriptRuntimeObservationPort | undefined,
   input: ObserveJavaScriptRuntimeInput,
@@ -66,11 +60,7 @@ export const observeJavaScriptRuntime = async (
   const ready = requireProvider(provider, "observe_javascript_runtime");
   if (!ready.ok) return ready;
   if (options.signal?.aborted)
-    return err(
-      new AnalysisCancelledError("observe_javascript_runtime", {
-        cause: options.signal.reason,
-      }),
-    );
+    return err(cancelledBy("observe_javascript_runtime", options.signal));
   const result = await ready.value.observe(input, options);
   if (!result.ok) {
     const partial = result.error.partialObservation;
@@ -82,24 +72,17 @@ export const observeJavaScriptRuntime = async (
       const report = javascriptRuntimeObservationSchema.safeParse(partial);
       if (report.success) {
         const mismatch = runtimeSelectionFailure(input, report.data);
-        if (mismatch !== undefined) {
-          result.error.retainSecondaryFailure(mismatch);
-          return err(
-            keepIncompleteObservation(
-              result.error,
+        if (mismatch === undefined) {
+          result.error.partialObservation =
+            createJavaScriptRuntimeObservationEvidence(
               "observe_javascript_runtime",
-              "Inspector retained a non-JSON incomplete observation.",
-            ),
-          );
+              input,
+              report.data,
+              ready.value.identity(),
+            );
+          return result;
         }
-        result.error.partialObservation =
-          createJavaScriptRuntimeObservationEvidence(
-            "observe_javascript_runtime",
-            input,
-            report.data,
-            ready.value.identity(),
-          );
-        return result;
+        result.error.retainSecondaryFailure(mismatch);
       }
     }
     return err(
@@ -131,7 +114,6 @@ export const observeJavaScriptRuntime = async (
   );
 };
 
-/** Shape-valid observations still must identify the caller-selected request. */
 const runtimeSelectionFailure = (
   input: ObserveJavaScriptRuntimeInput,
   report: JavaScriptRuntimeObservation,

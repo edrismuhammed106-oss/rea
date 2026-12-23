@@ -1,11 +1,11 @@
 import { expect, it } from "vitest";
-import { AnalysisCleanupLease } from "../artifacts/AnalysisCleanupLease.js";
+import { AnalysisCleanupLease } from "../resources/AnalysisCleanupLease.js";
 import {
   AnalysisCancelledError,
   AnalysisCapabilityUnavailableError,
 } from "../domain/analysisErrorCore.js";
 import { err, ok } from "../domain/result.js";
-import { createAnalysisExecution } from "./AnalysisProvider.js";
+import { createAnalysisExecution } from "../ports/AnalysisProvider.js";
 import { EnhancedTools } from "./EnhancedTools.js";
 
 it.each([
@@ -47,7 +47,10 @@ it.each([
           ),
         );
       },
-    }).execute("batch_decompile", { addresses: ["first", "second", "third"] });
+    }).executeValidated({
+      name: "batch_decompile",
+      input: { addresses: ["first", "second", "third"] },
+    });
     if (result.ok)
       throw new Error("Unresolved cleanup was reported as a completed batch");
     expect(result.error).toBe(failure);
@@ -71,9 +74,10 @@ it.each([
     if (stage === "procedure_pseudo_code")
       expect(result).toMatchObject({
         partialResult: {
-          total: 1,
+          total: 3,
           succeeded: 1,
           failed: 0,
+          remaining: 2,
           items: [
             { address: "first", status: "ok", pseudocode: "code 0x1000" },
           ],
@@ -83,6 +87,43 @@ it.each([
     expect(result.error.cleanupIncomplete).toBe(false);
   },
 );
+
+it("reports the full remainder when cleanup stops the first pseudocode read", async () => {
+  const failure = new AnalysisCapabilityUnavailableError(
+    "fixture",
+    "procedure_pseudo_code",
+    "child failed",
+    { cleanup: { reason: "worker is still owned", resources: ["worker"] } },
+  );
+  const lease = new AnalysisCleanupLease(async () => {}, ["worker"]);
+  lease.bindCleanupError(failure);
+  const result = await new EnhancedTools({
+    execute: async (operation, parameters) => {
+      const selector = String(parameters.procedure ?? parameters.address);
+      if (operation === "procedure_pseudo_code") return err(failure);
+      return ok(
+        createAnalysisExecution(
+          operation === "procedure_address" ? selector : "entry",
+          { id: "fixture", name: "Fixture", version: "1" },
+        ),
+      );
+    },
+  }).executeValidated({
+    name: "batch_decompile",
+    input: { addresses: ["0x1000", "0x2000", "0x3000"] },
+  });
+  if (result.ok) throw new Error("Unresolved cleanup completed the batch");
+  expect(result).toMatchObject({
+    partialResult: {
+      items: [],
+      total: 3,
+      succeeded: 0,
+      failed: 0,
+      remaining: 3,
+    },
+  });
+  await lease.release();
+});
 
 it.each([
   { mode: "provider", admitted: 0 },
@@ -121,9 +162,11 @@ it.each([
           ),
         );
       },
-    }).execute(
-      "batch_decompile",
-      { addresses: ["0x1000", "0x2000", "0x3000"] },
+    }).executeValidated(
+      {
+        name: "batch_decompile",
+        input: { addresses: ["0x1000", "0x2000", "0x3000"] },
+      },
       controller.signal,
     );
     if (result.ok) throw new Error("Cancelled batch completed successfully");
@@ -134,9 +177,10 @@ it.each([
     else
       expect(result).toMatchObject({
         partialResult: {
-          total: 1,
+          total: 3,
           succeeded: 1,
           failed: 0,
+          remaining: 2,
           items: [
             { address: "0x1000", pseudocode: "code 0x1000", status: "ok" },
           ],

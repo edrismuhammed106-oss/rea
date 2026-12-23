@@ -1,16 +1,21 @@
+import { capturedProviderOutput } from "../../process/capturedProviderOutput.js";
 import { selectArtifactCommandPath } from "../../process/ArtifactCommandPath.js";
+import type { HostPlatform } from "../../platform/HostPlatform.js";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, stat } from "node:fs/promises";
+import { access } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import {
   AnalysisArtifactChangedError,
   AnalysisCancelledError,
   AnalysisCapabilityUnavailableError,
   AnalysisOutputError,
+  cancelledBy,
 } from "../../domain/analysisErrorCore.js";
-import { ArtifactReaderFailure } from "../../artifacts/ArtifactReader.js";
-import type { ArtifactResourceScope } from "../../artifacts/ArtifactResourceScope.js";
+import {
+  ArtifactReaderFailure,
+  type ArtifactResourceScope,
+} from "../../resources/index.js";
 import { ProviderAdapterError } from "../../domain/providerAdapterError.js";
 import { ProviderCleanupError } from "../../domain/providerCleanupError.js";
 import { AnalysisError } from "../../domain/analysisErrorBase.js";
@@ -31,37 +36,23 @@ import {
   checkRecoveryDeadline,
   inventoryRecoveryFiles,
   fingerprintRecoveryFile,
-  recoveryFailureMessage,
 } from "./RecoveryFiles.js";
 import { RECOVERY_LIMITS, wakaruFixedLimitRecovery } from "./WakaruRelease.js";
+import { errorMessage } from "../../kernel/errorMessage.js";
 
 const OPERATION = "recover_javascript_sources";
 const WAKARU_REQUIREMENT =
   "Provide an absolute REA_WAKARU_COMMAND pointing to a Wakaru ^1.13.0 Linux x64 binary (verified with 1.14.0); no tool is installed by REA. See docs/guides/javascript/javascript-recovery.md#install-wakaru.";
 
-const commandCapturedOutput = (
-  snapshot: ReturnType<ProviderProcessSupervisor["snapshot"]>,
-) => ({
-  stdout: snapshot.stdout.text,
-  stderr: snapshot.stderr.text,
-  exit_code: snapshot.exitCode ?? null,
-  signal: snapshot.signal ?? null,
-  truncated:
-    snapshot.diagnosticTruncated === true || snapshot.outputIncomplete === true,
-});
-
-/** Wakaru recovery runs only on Linux x64; discovery and execution share this check. */
 export const wakaruHostSupported = (
   platform: NodeJS.Platform,
   arch: string,
 ): boolean => platform === "linux" && arch === "x64";
 
-/** Inject the owned process launcher while retaining production protocol parsing. */
 export type WakaruLauncher = (
   options: OwnedProviderProcessSpawnOptions,
 ) => Promise<SpawnedOwnedProviderProcess>;
 
-/** Cleanup failure carrying the live supervisor so the provider can retry it. */
 export class WakaruCleanupFailure extends ProviderCleanupError {
   constructor(
     readonly cleanupOwner: ProviderProcessSupervisor,
@@ -87,24 +78,27 @@ export class WakaruCleanupFailure extends ProviderCleanupError {
         ...(previousError instanceof AnalysisError
           ? { cleanupPrimary: previousError }
           : {}),
-        capturedOutput: commandCapturedOutput(snapshot),
+        capturedOutput: capturedProviderOutput(snapshot),
       },
     );
   }
 }
 
-/** Resolve and fingerprint explicitly configured tools; acquire nothing at startup. */
 export const resolveWakaruCommand = async (
   environment: Readonly<Record<string, string | undefined>>,
+  host: HostPlatform,
   resources?: ArtifactResourceScope,
   signal?: AbortSignal,
 ) => {
+  if (!wakaruHostSupported(host.platform, host.architecture)) {
+    const reason = `Wakaru recovery runs only on Linux x64; this host is ${host.platform} ${host.architecture}`;
+    throw new AnalysisCapabilityUnavailableError("wakaru", OPERATION, reason, {
+      userMessage: `${reason}.`,
+      remediationAction: `Run recover_javascript_sources on Linux x64 with REA_WAKARU_COMMAND set, or analyze an externally recovered modules directory on this host with analyze_javascript_application. See docs/guides/javascript/javascript-recovery.md#unsupported-hosts-and-manual-recovery-example-windows.`,
+    });
+  }
   const configured = environment.REA_WAKARU_COMMAND;
-  if (
-    !wakaruHostSupported(process.platform, process.arch) ||
-    configured === undefined ||
-    !isAbsolute(configured)
-  )
+  if (configured === undefined || !isAbsolute(configured))
     throw new AnalysisCapabilityUnavailableError(
       "wakaru",
       OPERATION,
@@ -120,15 +114,7 @@ export const resolveWakaruCommand = async (
       signal,
       resources,
     );
-    const limiter =
-      environment.REA_JAVASCRIPT_PRLIMIT_COMMAND ?? "/usr/bin/prlimit";
-    if (!isAbsolute(limiter))
-      throw new TypeError("REA_JAVASCRIPT_PRLIMIT_COMMAND must be absolute");
-    const limiterSelection = await selectArtifactCommandPath(limiter, signal);
-    await access(limiterSelection.resolvedPath, constants.X_OK);
-    if (!(await stat(limiter)).isFile())
-      throw new TypeError(`Resource limiter is not a regular file: ${limiter}`);
-    return { command: selection, limiter: limiterSelection, ...fingerprint };
+    return { command: selection, ...fingerprint };
   } catch (cause: unknown) {
     if (
       cause instanceof AnalysisCancelledError ||
@@ -137,7 +123,7 @@ export const resolveWakaruCommand = async (
         (cause.cleanup !== undefined || cause.reason === "cancelled"))
     )
       throw cause;
-    const reason = `Configured Wakaru or util-linux prlimit is unavailable: ${recoveryFailureMessage(cause)}`;
+    const reason = `Configured Wakaru is unavailable: ${errorMessage(cause)}`;
     throw new AnalysisCapabilityUnavailableError("wakaru", OPERATION, reason, {
       cause,
       userMessage: reason,
@@ -156,31 +142,39 @@ type WakaruCommandContext = {
   launcher?: WakaruLauncher;
   staging?: string;
   resources: ArtifactResourceScope;
+  limiterProbe?: true;
 };
 
-/** Run one bounded command and verify cleanup before consuming its output. */
 export const runWakaruCommand = async (context: WakaruCommandContext) => {
   checkRecoveryDeadline(context.deadline, context.signal);
   const runId = `rea-wakaru-${randomUUID()}`;
   const spawned = await (context.launcher ?? spawnOwnedProviderProcess)({
-    command: context.limiter,
-    arguments: [
-      ...prlimitArgumentVector(
-        {
-          address_space_bytes: RECOVERY_LIMITS.addressSpaceBytes,
-          file_bytes: RECOVERY_LIMITS.outputBytes,
-          cpu_seconds: RECOVERY_LIMITS.cpuSeconds,
-        },
-        context.command,
-      ),
-      ...context.arguments,
-    ],
+    command: context.limiterProbe === true ? context.command : context.limiter,
+    arguments:
+      context.limiterProbe === true
+        ? [...context.arguments]
+        : [
+            ...prlimitArgumentVector(
+              {
+                address_space_bytes: RECOVERY_LIMITS.addressSpaceBytes,
+                file_bytes: RECOVERY_LIMITS.outputBytes,
+                cpu_seconds: RECOVERY_LIMITS.cpuSeconds,
+              },
+              context.command,
+            ),
+            ...context.arguments,
+          ],
     expectedCommand: null,
     runId,
     cwd: context.cwd,
     hostEnvironment: context.environment,
     ...(context.signal === undefined ? {} : { signal: context.signal }),
-    env: { TMPDIR: context.cwd, RAYON_NUM_THREADS: "1", NO_COLOR: "1" },
+    env: {
+      TMPDIR: context.cwd,
+      RAYON_NUM_THREADS: "1",
+      NO_COLOR: "1",
+      ...(context.limiterProbe === true ? { LC_ALL: "C", LANG: "C" } : {}),
+    },
   }).catch((cause: unknown) => {
     const cancellation = processInspectionCancellationError(cause, OPERATION);
     let primary: AnalysisError;
@@ -193,16 +187,14 @@ export const runWakaruCommand = async (context: WakaruCommandContext) => {
           reason:
             "Failed to launch configured Wakaru through util-linux prlimit",
           command: context.command,
-          detail: recoveryFailureMessage(cause),
+          detail: errorMessage(cause),
         },
       });
       primary =
         context.signal?.aborted === true
           ? analysisErrorWithCancellation(
               physical,
-              new AnalysisCancelledError(OPERATION, {
-                cause: context.signal.reason,
-              }),
+              cancelledBy(OPERATION, context.signal),
             )
           : physical;
     }
@@ -237,7 +229,8 @@ export const runWakaruCommand = async (context: WakaruCommandContext) => {
   );
   let failure: unknown;
   try {
-    while (!(await supervisor.waitForOutputClose(100))) {
+    for (;;) {
+      const outputClosed = await supervisor.waitForOutputClose(100);
       checkRecoveryDeadline(context.deadline, context.signal);
       if (oversized)
         throw new AnalysisOutputError(
@@ -247,6 +240,7 @@ export const runWakaruCommand = async (context: WakaruCommandContext) => {
             `Wakaru diagnostic stream exceeds the ${String(RECOVERY_LIMITS.reportBytes)}-byte report allowance`,
           ),
         );
+      if (outputClosed) break;
       if (context.staging !== undefined)
         await inventoryRecoveryFiles(
           context.staging,
@@ -254,29 +248,18 @@ export const runWakaruCommand = async (context: WakaruCommandContext) => {
           context.resources,
         );
     }
-    checkRecoveryDeadline(context.deadline, context.signal);
-    if (oversized)
-      throw new AnalysisOutputError(
-        OPERATION,
-        "Wakaru diagnostic stream exceeds 8 MiB",
-        wakaruFixedLimitRecovery(
-          `Wakaru diagnostic stream exceeds the ${String(RECOVERY_LIMITS.reportBytes)}-byte report allowance`,
-        ),
-      );
   } catch (cause: unknown) {
     failure = cause;
   }
   const stopped = await supervisor.stop();
   const snapshot = supervisor.snapshot();
   if (context.signal?.aborted === true) {
-    const cancelled = new AnalysisCancelledError(OPERATION, {
-      cause: context.signal.reason,
-    });
+    const cancelled = cancelledBy(OPERATION, context.signal);
     if (failure === undefined || failure instanceof AnalysisError)
       failure = analysisErrorWithCancellation(failure, cancelled);
   }
-  if (failure instanceof AnalysisError)
-    failure.retainCapturedOutput(commandCapturedOutput(snapshot));
+  const captured = capturedProviderOutput(snapshot);
+  if (failure instanceof AnalysisError) failure.retainCapturedOutput(captured);
   if (stopped.status === "incomplete")
     throw new WakaruCleanupFailure(
       supervisor,
@@ -288,10 +271,10 @@ export const runWakaruCommand = async (context: WakaruCommandContext) => {
     );
   if (failure !== undefined) throw failure;
   return {
-    exit_code: snapshot.exitCode ?? null,
-    signal: snapshot.signal ?? null,
-    stdout: snapshot.stdout.text,
-    stderr: snapshot.stderr.text,
+    exit_code: captured.exit_code ?? null,
+    signal: captured.signal ?? null,
+    stdout: captured.stdout,
+    stderr: captured.stderr,
     command: context.command,
     arguments: [...context.arguments],
     resource_limiter: context.limiter,

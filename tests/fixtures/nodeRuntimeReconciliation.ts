@@ -3,7 +3,6 @@ import { JAVASCRIPT_APPLICATION_EVIDENCE_EXAMPLE } from "../../src/contracts/jav
 import { javascriptRuntimeObservationSchema } from "../../src/domain/javascript/javascriptRuntimeObservation.js";
 import { V8_INSPECTOR_PROVIDER_IDENTITY } from "../../src/inspector/providerIdentity.js";
 
-/** Synthetic, schema-validated capture; this is not a live Inspector observation. */
 export const nodeReconciliationFixture = (scriptObserved: boolean) => {
   const location = {
     kind: "file",
@@ -48,6 +47,7 @@ export const nodeReconciliationFixture = (scriptObserved: boolean) => {
           ]
         : [],
       observed_total: scriptObserved ? 1 : 0,
+      parse_failed_total: 0,
       excluded: { unsupported_location: 0, invalid_protocol_value: 0 },
     },
     execution_contexts: [],

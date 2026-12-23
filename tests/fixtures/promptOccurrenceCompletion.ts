@@ -17,9 +17,8 @@ import { parseArtifactInventoryEvidence } from "../../src/domain/artifactInvento
 import { compareUnicodeCodePoints } from "../../src/domain/unicodeCodePointOrder.js";
 import { createEvidence } from "../../src/domain/evidence.js";
 import { createServer } from "../../src/server/createServer.js";
+import { createMcpSchemaValidation } from "./mcpSchemaValidation.js";
 
-// Run on Node's main-thread stack, like the stdio MCP server. No real ZIP or
-// provider is involved: these are authenticated, synthetic inventory facts.
 const count = Number(process.argv[2]);
 const started = performance.now();
 const sha256 = "0".repeat(64);
@@ -127,10 +126,13 @@ const session = new BinarySession(
 const retained = session.recordEvidence(evidence);
 if (!retained.ok) throw retained.error;
 const server = createServer({ kind: "session", session }, { environment: {} });
-const client = new Client({
-  name: "occurrence-completion-control",
-  version: "1",
-});
+const client = new Client(
+  {
+    name: "occurrence-completion-control",
+    version: "1",
+  },
+  { jsonSchemaValidator: createMcpSchemaValidation() },
+);
 const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 try {
   await server.connect(serverTransport);
@@ -151,7 +153,6 @@ try {
     total: expected.length,
     hasMore: expected.length > 100,
   });
-  // Prefix matching must examine IDs beyond the first completion page.
   const last = expected.at(-1)!;
   assert.deepEqual(await complete(last), {
     values: [last],

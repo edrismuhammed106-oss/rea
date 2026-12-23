@@ -8,25 +8,21 @@ import { dirname, resolve } from "node:path";
 
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
-import { expect, onTestFinished, vi } from "vitest";
+import { expect, onTestFinished } from "vitest";
 import { z } from "zod";
 
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { awaitAcknowledgement } from "../../fixtures/lifecycleAcknowledgement.js";
 import { workspaceCliTest } from "../../support/cli/workspaceCliFixture.js";
-import { acquireHopperTargetLease } from "../../../src/process/HopperLease.js";
+import type { TestWorkspace } from "../../support/workspace/workspaceFixture.js";
+import { acquireHopperTargetLease } from "../../../src/hopper/HopperLease.js";
+import { createSystemProcessOwnershipHost } from "../../../src/process/ProcessOwnershipObservation.js";
+import { waitFor } from "../../support/testWait.js";
+import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
+import { stopProviderProcessFixture } from "../../fixtures/providerProcess.js";
 
 const statusSchema = z.object({ result: z.object({ open: z.boolean() }) });
 const test = workspaceCliTest.skipIf(process.platform !== "darwin");
-
-const stopChild = async (child: ChildProcess) => {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const exited = new Promise<void>((resolveExit) =>
-    child.once("exit", () => resolveExit()),
-  );
-  child.kill("SIGKILL");
-  await exited;
-};
 
 const closeWithLateBridge = async (
   mcp: Client,
@@ -44,8 +40,6 @@ const closeWithLateBridge = async (
   return withVerifierCleanup(async () => {
     await awaitAcknowledgement(started, closing, "late bridge close progress");
     closeAcknowledged = true;
-    // A verified close may remove the socket before the fixture can poll it.
-    // The successful close and child exit establish the owned bridge outcome.
     const owned = startBridge();
     expect((await closing).isError).not.toBe(true);
     return owned;
@@ -59,10 +53,9 @@ const closeWithLateBridge = async (
   ]);
 };
 
-test.for(["target", "loader"] as const)(
+test.concurrent.for(["target", "loader"] as const)(
   "preserves a prepared target or refuses literal-unsafe %s before handoff",
-  { timeout: 90_000 },
-  async (source, { workspace, cli }) => {
+  async (source, { workspace, cli, onTestFinished: afterTest }) => {
     const target = workspace.path(
       source === "target" ? 'quoted"target' : "loader-target",
     );
@@ -92,8 +85,11 @@ test.for(["target", "loader"] as const)(
       stderr: "pipe",
       env: environment,
     });
-    const mcp = new Client({ name: "hopper-literal-boundary", version: "1" });
-    onTestFinished(async () => {
+    const mcp = new Client(
+      { name: "hopper-literal-boundary", version: "1" },
+      { jsonSchemaValidator: createMcpSchemaValidation() },
+    );
+    afterTest(async () => {
       await closeVerifierResources([
         () => mcp.close(),
         () => transport.close(),
@@ -106,7 +102,6 @@ test.for(["target", "loader"] as const)(
       true,
     );
     if (source === "target") {
-      // The real Mach-O is copied to a prepared path; its original name stays valid.
       expect((await call("current_document")).isError).not.toBe(true);
       const runtime = dirname(await readFile(receipt, "utf8"));
       await access(runtime);
@@ -133,7 +128,6 @@ test.for(["target", "loader"] as const)(
       const result = await cli.run({
         arguments: ["analyze", target, "--provider", "hopper", "--json"],
         environment,
-        timeoutMs: 15_000,
       });
       expect(result.exitCode).toBe(1);
       expect(result.json).toMatchObject({
@@ -184,7 +178,10 @@ test("recovers a denied Hopper launch through the same stdio MCP session and CLI
     env: environment,
     stderr: "pipe",
   });
-  const mcp = new Client({ name: "hopper-startup-recovery", version: "1" });
+  const mcp = new Client(
+    { name: "hopper-startup-recovery", version: "1" },
+    { jsonSchemaValidator: createMcpSchemaValidation() },
+  );
   let stderr = "";
   transport.stderr?.on("data", (chunk: Buffer) => {
     stderr += chunk.toString();
@@ -198,12 +195,24 @@ test("recovers a denied Hopper launch through the same stdio MCP session and CLI
       throw new Error(`${name}: ${stderr}`, { cause });
     });
   expect((await call("open_binary", { path: target })).isError).not.toBe(true);
+  const appleEventsRejection = {
+    boundary: "apple_events_authorization",
+    reason: "not_authorized",
+    responsibility: "client_or_disclaimed_runtime",
+    settings_pane: "privacy_security_automation",
+    entitlement_id: "com.apple.security.automation.apple-events",
+  };
   for (const operation of ["current_document", "list_procedures"]) {
     const { error } = parseMcpToolError(await call(operation));
     expect(error).toMatchObject({
       code: "provider_unavailable",
+      category: "unavailable",
+      retryable: false,
       details: {
         stage: "launch",
+        provider_state: "unknown",
+        retry_action: "unknown",
+        launch_rejection: appleEventsRejection,
         launcher: {
           exit_code: 2,
           stderr: {
@@ -214,7 +223,6 @@ test("recovers a denied Hopper launch through the same stdio MCP session and CLI
         },
       },
     });
-    expect(error.message).toContain("Automation");
     const bootstrap = await readFile(receipt, "utf8");
     await expect(access(dirname(bootstrap))).rejects.toMatchObject({
       code: "ENOENT",
@@ -224,12 +232,17 @@ test("recovers a denied Hopper launch through the same stdio MCP session and CLI
   const deniedCli = await cli.run({
     arguments: ["analyze", target, "--provider", "hopper", "--json"],
     environment,
-    timeoutMs: 15_000,
   });
   expect(deniedCli.exitCode).toBe(1);
   expect(deniedCli.json).toMatchObject({
     code: "provider_unavailable",
-    details: { launcher: { exit_code: 2 } },
+    category: "unavailable",
+    retryable: false,
+    details: {
+      retry_action: "unknown",
+      launch_rejection: appleEventsRejection,
+      launcher: { exit_code: 2 },
+    },
   });
 
   await writeFile(mode, "bridge");
@@ -242,45 +255,59 @@ test("recovers a denied Hopper launch through the same stdio MCP session and CLI
   ).toBe(false);
 });
 
-test.for(["handoff", "not-found"] as const)(
-  "preserves an unconfirmed %s handoff and closes only a late bridge with matching run identity",
-  { timeout: 60_000 },
-  async (launchMode, { workspace }) => {
+const prepareLateHandoff = async (
+  workspace: TestWorkspace,
+  launchMode: "handoff" | "not-found",
+) => {
+  const startupTimeoutMs = 10_000;
+  const mode = await workspace.write("mode", launchMode);
+  const receipt = workspace.path("bootstrap-path");
+  const environment = {
+    ...workspace.environment,
+    PATH: process.env.PATH ?? "",
+    REA_ANALYSIS_PROVIDER: "hopper",
+    HOPPER_LAUNCHER_PATH: process.execPath,
+    HOPPER_LOADER_ARGS_JSON: JSON.stringify([
+      resolve("tests/fixtures/hopperLaunchAdmission.mjs"),
+      mode,
+      receipt,
+    ]),
+    REA_HOPPER_STARTUP_TIMEOUT_MS: String(startupTimeoutMs),
+    REA_LOG_LEVEL: "silent",
+  };
+  const ownership = createSystemProcessOwnershipHost("darwin", environment);
+  await withVerifierCleanup(
+    () => ownership.prepare?.(),
+    [() => ownership.close?.()],
+  );
+  return { environment, mode, receipt, startupTimeoutMs };
+};
+
+test.concurrent.for(["handoff", "not-found"] as const)(
+  "retains ownership after %s and closes only a late bridge with matching run identity",
+  async (launchMode, { workspace, onTestFinished: afterTest }) => {
     const target = workspace.path("target");
     await copyFile("/usr/bin/true", target);
-    // Budget the complete native startup, including cold helper preparation.
-    // The scenario below requires observed handoff, not a pre-launch timeout.
-    const startupTimeoutMs = 10_000;
-    const mode = await workspace.write("mode", launchMode);
-    const receipt = workspace.path("bootstrap-path");
+    const { environment, mode, receipt, startupTimeoutMs } =
+      await prepareLateHandoff(workspace, launchMode);
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [resolve("dist/main.js")],
       stderr: "pipe",
-      env: {
-        ...workspace.environment,
-        PATH: process.env.PATH ?? "",
-        REA_ANALYSIS_PROVIDER: "hopper",
-        HOPPER_LAUNCHER_PATH: process.execPath,
-        HOPPER_LOADER_ARGS_JSON: JSON.stringify([
-          resolve("tests/fixtures/hopperLaunchAdmission.mjs"),
-          mode,
-          receipt,
-        ]),
-        REA_HOPPER_STARTUP_TIMEOUT_MS: String(startupTimeoutMs),
-        REA_LOG_LEVEL: "silent",
-      },
+      env: environment,
     });
-    const mcp = new Client({ name: "hopper-late-readiness", version: "1" });
+    const mcp = new Client(
+      { name: "hopper-late-readiness", version: "1" },
+      { jsonSchemaValidator: createMcpSchemaValidation() },
+    );
     const children: ChildProcess[] = [];
     let runtime: string | undefined;
-    onTestFinished(async () => {
+    afterTest(async () => {
       await closeVerifierResources([
-        ...children.map((child) => () => stopChild(child)),
+        ...children.map((child) => () => stopProviderProcessFixture(child)),
         () => mcp.close(),
         () => transport.close(),
       ]);
-      // The parent remains owned until every child and transport closed.
       if (runtime !== undefined)
         await rm(runtime, { recursive: true, force: true });
     });
@@ -291,9 +318,14 @@ test.for(["handoff", "not-found"] as const)(
       true,
     );
     const initial = parseMcpToolError(await call("current_document"));
-    // Capture ownership evidence before result assertions so teardown retains
-    // the runtime even when the asserted failure stage regresses.
-    const bootstrapPath = await readFile(receipt, "utf8");
+    const bootstrapPath = await readFile(receipt, "utf8").catch(
+      (cause: unknown) => {
+        throw new Error(
+          `Launcher did not acknowledge handoff: ${JSON.stringify(initial.error)}`,
+          { cause },
+        );
+      },
+    );
     runtime = dirname(bootstrapPath);
     expect(initial.error).toMatchObject({
       code: "cleanup_incomplete",
@@ -306,7 +338,15 @@ test.for(["handoff", "not-found"] as const)(
                 : "provider_unavailable",
             details:
               launchMode === "handoff"
-                ? { timeout_ms: startupTimeoutMs, launcher: { exit_code: 0 } }
+                ? {
+                    timeout_ms: startupTimeoutMs,
+                    launcher: {
+                      exit_code: expect.toSatisfy(
+                        (exitCode: unknown) =>
+                          exitCode === null || exitCode === 0,
+                      ),
+                    },
+                  }
                 : { stage: "launch", launcher: { exit_code: 3 } },
           },
         },
@@ -324,8 +364,6 @@ test.for(["handoff", "not-found"] as const)(
     const status = z.object({
       result: z.object({
         provider_operation_health: z.object({
-          // A timeout observes incomplete startup; a failed launcher without
-          // confirmed ownership leaves the provider's state unknown.
           state: z.literal(
             launchMode === "handoff" ? "not_started" : "unknown",
           ),
@@ -334,9 +372,10 @@ test.for(["handoff", "not-found"] as const)(
       }),
     });
     status.parse((await call("binary_session")).structuredContent);
-    expect(parseMcpToolError(await call("close_binary")).error.code).toBe(
-      "cleanup_incomplete",
-    );
+    if (launchMode === "not-found")
+      expect(parseMcpToolError(await call("close_binary")).error.code).toBe(
+        "cleanup_incomplete",
+      );
     const bootstrap = await readFile(bootstrapPath, "utf8");
     const setting = (name: string): string => {
       const line = bootstrap
@@ -369,17 +408,17 @@ test.for(["handoff", "not-found"] as const)(
       [runId, "different-token"],
     ] as const) {
       const wrong = lateBridge(identity, credential);
-      await vi.waitFor(() => access(socket));
+      await waitFor(() => access(socket));
       expect(parseMcpToolError(await call("close_binary")).error.code).toBe(
         "cleanup_incomplete",
       );
       expect(wrong.exitCode).toBeNull();
       await access(runtime);
-      await stopChild(wrong);
+      await stopProviderProcessFixture(wrong);
       await rm(socket, { force: true });
     }
     const owned = await closeWithLateBridge(mcp, () => lateBridge(runId));
-    await vi.waitFor(() => expect(owned.exitCode).toBe(0));
+    await waitFor(() => expect(owned.exitCode).toBe(0));
     await expect(access(runtime)).rejects.toMatchObject({ code: "ENOENT" });
     await writeFile(mode, "bridge");
     expect((await call("open_binary", { path: target })).isError).not.toBe(

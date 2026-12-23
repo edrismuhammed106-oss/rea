@@ -5,14 +5,12 @@ import {
 import {
   AnalysisCleanupLease,
   AnalysisCleanupLeaseGroup,
-} from "../artifacts/AnalysisCleanupLease.js";
-import {
   ArtifactResourceRetryFailure,
   ArtifactResourceScope,
-} from "../artifacts/ArtifactResourceScope.js";
-import { ArtifactReaderFailure } from "../artifacts/ArtifactReader.js";
+  ArtifactReaderFailure,
+} from "../resources/index.js";
 import { AnalysisError } from "../domain/analysisErrorBase.js";
-import { analysisErrorWithCleanupFailure } from "../domain/analysisErrorCleanup.js";
+import { analysisErrorWithCleanupDependencies } from "../domain/analysisErrorCleanup.js";
 import { ProviderCleanupError } from "../domain/providerCleanupError.js";
 import { RegularFileCleanupFailure } from "../filesystem/OwnedRegularFile.js";
 import { processInspectionCleanupFailures } from "../process/ProcessInspectionCleanup.js";
@@ -25,7 +23,6 @@ interface CommandOwner {
   readonly root: string | undefined;
 }
 
-/** Retain exact command/helper capabilities across invocation and shutdown. */
 export class ApktoolCommandCleanup {
   readonly #scope = new ArtifactResourceScope();
   readonly #owners = new Set<CommandOwner>();
@@ -142,11 +139,7 @@ export class ApktoolCommandCleanup {
     this.#bind(cleanup, retained);
     return bindProcessInspectionCancellations(
       cause,
-      analysisErrorWithCleanupFailure(
-        primary,
-        cleanup,
-        operation,
-      ).bindCleanupDependencies([primary, cleanup]),
+      analysisErrorWithCleanupDependencies(primary, cleanup, operation),
       operation,
     );
   }
@@ -184,8 +177,6 @@ export class ApktoolCommandCleanup {
       error,
       owners.map((owner) => owner.lease),
     );
-    // Helper cleanup can itself contain independently released peers. Its
-    // producer owns current labels; the leases own completion of this retry set.
     error.bindCleanupResourceOwner({
       get cleanupResources() {
         return [

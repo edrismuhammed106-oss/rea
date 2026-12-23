@@ -10,7 +10,6 @@ import {
   boundedProducerLimitsResultSchema,
 } from "../producerResourceLimits.js";
 
-// These strings are single sigrok arguments, never shell fragments.
 const selection = processArgumentSchema.min(1).max(8192);
 const signalInputShape = z.strictObject({
   producer_limits: boundedProducerLimitsSchema,
@@ -76,12 +75,6 @@ export const decodeSignalRecordingInputSchema =
       "Absolute local recording path",
     ),
   });
-export const signalRecordingOptionsSchema = signalInputShape
-  .omit({ path: true })
-  .refine(
-    withinSignalRecordingSelectorBudget,
-    signalRecordingSelectorBudgetIssue,
-  );
 export type DecodeSignalRecordingInput = z.infer<
   typeof decodeSignalRecordingInputSchema
 >;

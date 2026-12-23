@@ -21,9 +21,9 @@ import { err, ok } from "../../../../src/domain/result.js";
 
 import { HopperReleaseError } from "../../../../src/application/HopperReleaseFeed.js";
 import { projectAnalysisError } from "../../../../src/domain/analysisErrorProjection.js";
-import { ArtifactResourceScope } from "../../../../src/artifacts/ArtifactResourceScope.js";
-import { AnalysisCleanupLease } from "../../../../src/artifacts/AnalysisCleanupLease.js";
-import { ArtifactReaderFailure } from "../../../../src/artifacts/ArtifactReader.js";
+import { ArtifactResourceScope } from "../../../../src/resources/ArtifactResourceScope.js";
+import { AnalysisCleanupLease } from "../../../../src/resources/AnalysisCleanupLease.js";
+import { ArtifactReaderFailure } from "../../../../src/resources/ArtifactReader.js";
 import { PrivateRuntimeRoot } from "../../../../src/process/PrivateRuntimeRoot.js";
 import { HopperClient } from "../../../../src/hopper/HopperClient.js";
 import { selectLinuxPrivateDisplayStrategy } from "../../../../src/hopper/LinuxPrivateDisplayProbe.js";
@@ -52,6 +52,14 @@ const readyDirectDisplay = async () =>
 
 const execFileAsync = promisify(execFile);
 const verifiedSha256 = "0".repeat(64);
+
+const launcherVerification = () => ({
+  sha256: verifiedSha256,
+  version: "fixture",
+  primaryFingerprint: "0".repeat(40),
+  signingFingerprint: "1".repeat(40),
+  source: "signed_package_cache" as const,
+});
 const demoHelperPath = fileURLToPath(
   new URL("../../../../scripts/hopper-demo-x11.py", import.meta.url),
 );
@@ -102,14 +110,7 @@ for (const deniedStops of [0, 2])
         options(process.execPath),
         {
           platform: "win32",
-          verifyLinuxLauncher: async () =>
-            ok({
-              sha256: verifiedSha256,
-              version: "fixture",
-              primaryFingerprint: "0".repeat(40),
-              signingFingerprint: "1".repeat(40),
-              source: "signed_package_cache",
-            }),
+          verifyLinuxLauncher: async () => ok(launcherVerification()),
           selectPrivateDisplay: (settings) =>
             selectLinuxPrivateDisplayStrategy({
               ...settings,
@@ -574,14 +575,7 @@ it.skipIf(process.platform !== "linux")(
         ),
       },
       {
-        verifyLinuxLauncher: async () =>
-          ok({
-            sha256: verifiedSha256,
-            version: "fixture",
-            primaryFingerprint: "0".repeat(40),
-            signingFingerprint: "1".repeat(40),
-            source: "signed_package_cache",
-          }),
+        verifyLinuxLauncher: async () => ok(launcherVerification()),
         selectPrivateDisplay,
       },
     );
@@ -649,6 +643,37 @@ it.skipIf(process.platform !== "linux")(
   },
 );
 
+it("refuses a Linux demo launch when no launcher verification was supplied", async () => {
+  const directory = await createTestTempDirectory(
+    "rea-publisher-unconfigured-",
+  );
+  const targetPath = join(directory, "target");
+  await writeFile(targetPath, "fixture target");
+  const selectPrivateDisplay = vi.fn(readyDirectDisplay);
+  const launcher = new HopperApplicationLauncher(
+    { ...options("/unused/Hopper"), targetPath },
+    { platform: "linux", selectPrivateDisplay },
+  );
+  const result = await launcher.launch({
+    directory,
+    socketPath: join(directory, "bridge.sock"),
+    token: "fixture-token",
+    runId: randomUUID(),
+  });
+  if (result.ok) throw new Error("Unverified launcher started");
+  expect(projectAnalysisError(result.error)).toMatchObject({
+    code: "provider_unavailable",
+    details: {
+      stage: "launch",
+      launch_rejection: {
+        boundary: "publisher_verification",
+        reason: "verification_unavailable",
+      },
+    },
+  });
+  expect(selectPrivateDisplay).not.toHaveBeenCalled();
+});
+
 it.skipIf(process.platform !== "linux")(
   "asks the demo helper to shut down orderly so its X lock is removed",
   async () => {
@@ -668,14 +693,7 @@ it.skipIf(process.platform !== "linux")(
         ),
       },
       {
-        verifyLinuxLauncher: async () =>
-          ok({
-            sha256: verifiedSha256,
-            version: "fixture",
-            primaryFingerprint: "0".repeat(40),
-            signingFingerprint: "1".repeat(40),
-            source: "signed_package_cache",
-          }),
+        verifyLinuxLauncher: async () => ok(launcherVerification()),
         selectPrivateDisplay: readyDirectDisplay,
       },
     );
@@ -702,7 +720,6 @@ it.skipIf(process.platform !== "linux")(
       expect(await supervisor.stop()).toMatchObject({
         status: "verified-cleanup",
       });
-      // The helper shut down orderly: it removed its own lock before exiting.
       await expect(access(lockPath)).rejects.toMatchObject({ code: "ENOENT" });
       await expect(access(markerPath)).resolves.toBeUndefined();
     } finally {
@@ -735,14 +752,7 @@ it.skipIf(process.platform !== "linux")(
         ),
       },
       {
-        verifyLinuxLauncher: async () =>
-          ok({
-            sha256: verifiedSha256,
-            version: "fixture",
-            primaryFingerprint: "0".repeat(40),
-            signingFingerprint: "1".repeat(40),
-            source: "signed_package_cache",
-          }),
+        verifyLinuxLauncher: async () => ok(launcherVerification()),
         selectPrivateDisplay: readyDirectDisplay,
         demoOrderlyShutdownGraceMs: 500,
       },
@@ -756,8 +766,6 @@ it.skipIf(process.platform !== "linux")(
     if (!launched.ok) throw launched.error;
     const supervisor = new ProviderProcessSupervisor(launched.value);
     try {
-      // The fixture really started: its lock is on disk before we ask it to
-      // shut down, so an early fixture failure cannot fake a passing test.
       const deadline = Date.now() + 5_000;
       for (;;) {
         try {
@@ -773,11 +781,7 @@ it.skipIf(process.platform !== "linux")(
       expect(await supervisor.stop()).toMatchObject({
         status: "verified-cleanup",
       });
-      // Bounded by the configured 500 ms grace, not a hardcoded 10 s wait:
-      // the group kill must follow the ignored shutdown request promptly.
       expect(Date.now() - started).toBeLessThan(5_000);
-      // The fallback path ran: the helper was reaped by the group SIGKILL,
-      // and its lock survives because the orderly path never ran.
       expect(launched.value.process.signalCode).toBe("SIGKILL");
       await expect(access(lockPath)).resolves.toBeUndefined();
     } finally {
@@ -808,14 +812,7 @@ it.skipIf(process.platform !== "linux")(
         ),
       },
       {
-        verifyLinuxLauncher: async () =>
-          ok({
-            sha256: verifiedSha256,
-            version: "fixture",
-            primaryFingerprint: "0".repeat(40),
-            signingFingerprint: "1".repeat(40),
-            source: "signed_package_cache",
-          }),
+        verifyLinuxLauncher: async () => ok(launcherVerification()),
         selectPrivateDisplay: readyDirectDisplay,
       },
     );
@@ -828,8 +825,6 @@ it.skipIf(process.platform !== "linux")(
     if (!launched.ok) throw launched.error;
     const supervisor = new ProviderProcessSupervisor(launched.value);
     try {
-      // The fixture wrote its lock, then killed itself with SIGKILL before
-      // the launcher asked for cleanup.
       const lockDeadline = Date.now() + 5_000;
       for (;;) {
         try {
@@ -852,8 +847,6 @@ it.skipIf(process.platform !== "linux")(
       expect(await supervisor.stop()).toMatchObject({
         status: "verified-cleanup",
       });
-      // No grace wait: the helper was already gone, so cleanup must not sit
-      // out the 10 s orderly shutdown window.
       expect(Date.now() - started).toBeLessThan(5_000);
       expect(launched.value.process.signalCode).toBe("SIGKILL");
     } finally {

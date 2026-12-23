@@ -1,8 +1,15 @@
 import { readProcessInspectionFile } from "./ProcessInspectionFile.js";
+import { HOST_PLATFORM } from "../platform/HostPlatform.js";
+import {
+  describeSystemPs,
+  PROCESS_INVENTORY_PS_ARGUMENTS,
+  LINUX_SYSTEM_PS_LOCATIONS,
+  resolveSystemPs,
+  type SystemPs,
+} from "./systemPs.js";
 import {
   assertProcessOwnershipInspectionActive,
   ProcessOwnershipIdentityBatchFailure,
-  rethrowProcessOwnershipInspectionFailure,
   waitForProcessOwnershipInspection,
 } from "./ProcessInspectionCancellation.js";
 import { ProcessAdmissionError } from "./ProcessAdmissionError.js";
@@ -30,12 +37,11 @@ import { descendantsOf, liveProcesses } from "./ProcessOwnershipProcessTree.js";
 import {
   execFileOutput,
   execFileOutputFailure,
-  HOST_SPAWN_CAPACITY_CODES,
   spawnCapacityExhausted,
 } from "./ExecFileOutput.js";
+import { launchExhaustedResource } from "./launchFailure.js";
 import {
   createDarwinProcessRunTokenReader,
-  DarwinProcessOwnershipInspectionError,
   type DarwinProcessReaderCompiler,
 } from "./DarwinProcessRunTokenReader.js";
 import { darwinHelperCacheDirectory } from "./DarwinHelperCache.js";
@@ -43,31 +49,52 @@ import {
   ProcessRunTokenReadError,
   readProcessRunToken,
   readProcessRunTokens,
+  rethrowInspectionFailure,
 } from "./ProcessRunTokenObservations.js";
 import type {
   OwnedProcessGroup,
   ProcessGroupObservation,
   ProcessLineageObservation,
   ProcessOwnershipHost,
+  ProcessInspectionPurpose,
   ProcessIdentityObservation,
   ProcessOwnershipFact,
   ProcessOwnershipBaseline,
   ProcessRunTokenObservation,
   ProcessTableEntry,
+  ProcessInspectionDiagnostic,
 } from "./ProcessOwnership.js";
 import type { ProcessOwnershipEvidenceOwner } from "./ProcessOwnershipEvidence.js";
+import { errorMessage } from "../kernel/errorMessage.js";
 
-/** Native preparation transfers its typed helper owner instead of an unavailable row. */
-const rethrowInspectionFailure = (cause: unknown): void => {
-  if (
-    cause instanceof DarwinProcessOwnershipInspectionError &&
-    (cause.cleanupOwner !== undefined || cause.cleanupFailure !== undefined)
-  )
-    throw cause;
-  rethrowProcessOwnershipInspectionFailure(cause);
-};
+export class ProcessTableInspectionError extends Error {
+  readonly _tag = "ProcessTableInspectionError";
+  readonly inspection: ProcessInspectionDiagnostic;
 
-/** Observe multiple groups from one process snapshot and one token batch. */
+  constructor(command: string, arguments_: readonly string[], cause: unknown) {
+    const reason = errorMessage(cause);
+    super(`${command} process-table inspection failed: ${reason}`, { cause });
+    this.name = "ProcessTableInspectionError";
+    const code =
+      cause instanceof Error && "code" in cause ? cause.code : undefined;
+    const syscall =
+      cause instanceof Error && "syscall" in cause ? cause.syscall : undefined;
+    this.inspection = {
+      capability: "process_table",
+      command,
+      arguments: [...arguments_],
+      system_code:
+        typeof code === "string" ||
+        (typeof code === "number" && Number.isSafeInteger(code))
+          ? code
+          : null,
+      syscall: typeof syscall === "string" ? syscall : null,
+      reason,
+      remediation_action: `Ensure ${command} is available and the host context permits it to execute and read the process table. Review the reported retained resources; cleanup remains unverified until the owning runtime confirms release.`,
+    };
+  }
+}
+
 export const observeOwnedProcessGroups = async (
   runId: string,
   processGroupIds: readonly number[],
@@ -101,6 +128,7 @@ export const observeOwnedProcessGroups = async (
       host,
       signal,
     );
+    const groupIdSet = new Set(groupIds);
     const candidateProcesses = observationRows.filter((process) => {
       if (retainedPids.has(process.pid)) return true;
       const identity = firstIdentities.get(process.pid);
@@ -108,12 +136,12 @@ export const observeOwnedProcessGroups = async (
         if (processIdentityHasExited(identity)) return false;
         if (
           identity.relation?.state === "observed" &&
-          groupIds.includes(identity.relation.processGroupId)
+          groupIdSet.has(identity.relation.processGroupId)
         )
           return true;
-        return groupIds.includes(process.processGroupId);
+        return groupIdSet.has(process.processGroupId);
       }
-      return groupIds.includes(process.processGroupId);
+      return groupIdSet.has(process.processGroupId);
     });
     const facts = await readProcessOwnershipFacts(
       candidateProcesses,
@@ -126,7 +154,7 @@ export const observeOwnedProcessGroups = async (
       listedRows: processes.length,
       listedPids: new Set(processes.map(({ pid }) => pid)),
       leaderPid: -1,
-      processGroupIds: new Set(groupIds),
+      processGroupIds: groupIdSet,
       scopeFacts: facts,
     });
     const observations = new Map<number, ProcessGroupObservation>(
@@ -134,10 +162,8 @@ export const observeOwnedProcessGroups = async (
     );
     for (const fact of facts) {
       if (processIdentityHasExited(fact.identityAfter)) continue;
-      // An initial unreadable membership remains uncertain only while the
-      // final native fact does not establish that this candidate has exited.
       if (
-        groupIds.includes(fact.process.processGroupId) &&
+        groupIdSet.has(fact.process.processGroupId) &&
         (fact.identityBefore.state !== "readable" ||
           fact.identityBefore.relation?.state !== "observed")
       )
@@ -150,13 +176,16 @@ export const observeOwnedProcessGroups = async (
         fact.identityAfter.relation?.state === "observed"
           ? fact.identityAfter.relation.processGroupId
           : undefined;
-      const candidateGroups = groupIds.filter(
-        (groupId) =>
-          nativeGroupId === groupId ||
-          (nativeGroupId === undefined &&
-            fact.process.processGroupId === groupId),
-      );
-      for (const groupId of candidateGroups) {
+      const matchedGroupId =
+        nativeGroupId !== undefined
+          ? groupIdSet.has(nativeGroupId)
+            ? nativeGroupId
+            : undefined
+          : groupIdSet.has(fact.process.processGroupId)
+            ? fact.process.processGroupId
+            : undefined;
+      if (matchedGroupId !== undefined) {
+        const groupId = matchedGroupId;
         if (observations.get(groupId)?.state === "unverifiable") continue;
         if (
           fact.state !== "same-generation" ||
@@ -237,13 +266,6 @@ export const observeOwnedProcessGroups = async (
   return observations;
 };
 
-/**
- * Record the live launcher and descendant lineage after run-token validation.
- *
- * The observation is intentionally point-in-time. A verified empty descendant
- * list means no descendants were live during this observation, not that the
- * run never created a short-lived child.
- */
 export const observeOwnedProcessLineage = async (
   ownership: OwnedProcessGroup,
   host: ProcessOwnershipHost = systemProcessOwnershipHost,
@@ -268,9 +290,6 @@ export const observeOwnedProcessLineage = async (
     return unavailableLineage(ownership, identityFailure);
   const descendants = descendantsOf([launcher.pid], processes);
   const verifiedDescendants: ProcessTableEntry[] = [];
-  // Seed every initial row. A later refresh reads a row again when its parent,
-  // group, or launcher-tree membership changes. A row whose token was read is
-  // read again on every later refresh: parent and group are not a generation.
   const initialTree = new Set(descendants.map(({ pid }) => pid));
   const initialRelations = new Map<number, ExaminedLineageRefresh>();
   const examinedRefresh = new Map<number, ExaminedLineageRefresh>();
@@ -340,6 +359,9 @@ export const observeOwnedProcessLineage = async (
       latestRefreshPids = new Set(refreshed.map(({ pid }) => pid));
     }
   }
+  const refreshDescendantPids = new Set(
+    refreshDescendants.map(({ pid }) => pid),
+  );
   return {
     status: "verified",
     observedAt: new Date().toISOString(),
@@ -353,7 +375,7 @@ export const observeOwnedProcessLineage = async (
           ({ pid }) =>
             (latestRefreshPids === undefined || latestRefreshPids.has(pid)) &&
             !suppressedRefreshPids.has(pid) &&
-            !refreshDescendants.some((descendant) => descendant.pid === pid),
+            !refreshDescendantPids.has(pid),
         ),
         ...refreshDescendants,
       ]
@@ -386,9 +408,6 @@ const observeNativeOwnedProcessLineage = async (
     nativeLauncher === undefined
       ? null
       : launcherIdentityFailure(nativeLauncher, ownership);
-  // Missing native facts leave table ancestry as candidate scope only. Keep
-  // unresolved and exited intermediates as discovery bridges to descendants;
-  // only validated live native facts may authorize the published lineage.
   const candidateProcesses = processes.map((process) => {
     const identity = initialIdentities.get(process.pid);
     const nativeProcess =
@@ -402,23 +421,17 @@ const observeNativeOwnedProcessLineage = async (
     ...(launcher === undefined ? [] : [launcher]),
     ...descendants,
   ];
-  // A retained candidate may have moved outside the current launcher lineage.
   const nativeExitedPids = new Set(
     processes
       .filter(({ pid }) => processIdentityHasExited(initialIdentities.get(pid)))
       .map(({ pid }) => pid),
   );
-  // A native terminal fact settles the old candidate. Keep its ancestry link,
-  // but do not enroll a replacement that appears during later token reads.
   const candidates = lineageRows.filter(
     ({ pid }) => !nativeExitedPids.has(pid),
   );
   const facts = await readProcessOwnershipFacts(candidates, host, undefined, {
     identityBefore: initialIdentities,
   });
-  // Preserve each generation's ownership evidence before projecting a lineage.
-  // A later candidate failure or a smaller future lineage cannot erase a
-  // token-verified helper that has since detached from this launcher.
   ownership.evidenceOwner?.reconcile(facts, {
     runId: ownership.runId,
     listedRows: processes.length,
@@ -428,9 +441,6 @@ const observeNativeOwnedProcessLineage = async (
       ownership.processGroupId,
       ...(ownership.sampledProcessGroupIds ?? []),
     ]),
-    // A readable mismatching launcher disproves the captured anchors. Keep
-    // independent token evidence, existing candidates, and unknown/exit bridges.
-    // Later same-generation movement cannot erase valid initial scope.
     allowCapturedScope: identityFailure === null,
     nativeExitedPids,
     unverifiedLineageRelations: new Map(
@@ -551,29 +561,14 @@ const observeNativeOwnedProcessLineage = async (
   };
 };
 
-/** Relation already classified for one PID seen by an identityless refresh. */
 interface ExaminedLineageRefresh {
   readonly parentPid: number;
   readonly processGroupId: number;
-  /** True when this row was a launcher descendant at this classification. */
   readonly inTree: boolean;
-  /** True after this refresh has read the row's run token. */
   readonly tokenChecked: boolean;
   readonly descendant: ProcessTableEntry | undefined;
 }
 
-/**
- * A liveness refresh is a process table, not a boolean. New rows still under
- * the launcher join the published lineage after a matching token. A matching
- * token outside that tree, or an unreadable live row, blocks a verified result.
- * A readable foreign token outside the tree is not part of this run. A row is
- * read again when its parent, process group, or launcher-tree membership
- * changes. A row whose token was already read is read again on every later
- * refresh, because those fields do not identify a process generation.
- * Unchanged rows from the initial snapshot are not read again. The launcher
- * is read on every refresh; a missing, unowned, or relation-mismatched
- * launcher PID is unavailable.
- */
 const classifyIdentitylessLineageRefresh = async (
   ownership: OwnedProcessGroup,
   launcherPid: number,
@@ -722,7 +717,6 @@ const unavailableLineage = (
   reason,
 });
 
-/** Parse the NUL-delimited Linux process environment without nameless keys. */
 export const parseProcessEnvironment = (
   value: string,
 ): Readonly<Record<string, string>> => {
@@ -749,7 +743,7 @@ const identityFact = (
   };
 
 const readIdentityFacts = async (
-  processes: readonly ProcessTableEntry[],
+  processes: readonly Pick<ProcessTableEntry, "pid">[],
   host: ProcessOwnershipHost,
   phase: "before" | "after",
   signal?: AbortSignal,
@@ -788,7 +782,6 @@ const readIdentityFacts = async (
   }
 };
 
-/** Read native identities/relations for caller-supplied rows without listing processes. */
 export const readNativeProcessIdentityMap = async (
   processes: readonly ProcessTableEntry[],
   host: ProcessOwnershipHost,
@@ -802,12 +795,11 @@ export const readNativeProcessIdentityMap = async (
  * A deadline, unavailable read or changed generation remains explicit evidence.
  */
 export const settleExitingProcessIdentities = async (
-  processes: readonly ProcessTableEntry[],
+  processes: readonly Pick<ProcessTableEntry, "pid">[],
   host: ProcessOwnershipHost,
   initial: ReadonlyMap<number, ProcessIdentityObservation>,
   signal?: AbortSignal,
   budget: ProcessExitSettlementBudget = { deadline: undefined },
-  /** Keep the initial read's selective Linux credential facts on refresh. */
   credentialPids?: ReadonlySet<number>,
 ): Promise<ReadonlyMap<number, ProcessIdentityObservation>> => {
   assertProcessOwnershipInspectionActive(signal);
@@ -849,14 +841,13 @@ export const settleExitingProcessIdentities = async (
   return identities;
 };
 
-/** Corroborate Linux token-open exit races without granting signal authority. */
 export const settleVanishedTokenFacts = async (
   facts: readonly ProcessOwnershipFact[],
   host: ProcessOwnershipHost,
   budget: ProcessExitSettlementBudget,
   signal?: AbortSignal,
 ): Promise<readonly ProcessOwnershipFact[]> => {
-  if ((host.platform ?? process.platform) !== "linux") return facts;
+  if ((host.platform ?? HOST_PLATFORM.platform) !== "linux") return facts;
   let pending = facts
     .filter(
       ({ token, identityAfter }) =>
@@ -916,11 +907,6 @@ export const settleVanishedTokenFacts = async (
   return current;
 };
 
-/**
- * Read identity, token, then identity for caller-provided rows. This owner
- * never enumerates the process table; a token is tied to a generation only
- * when both native identity observations match.
- */
 export const readProcessOwnershipFacts = async (
   processes: readonly ProcessTableEntry[],
   host: ProcessOwnershipHost,
@@ -973,13 +959,8 @@ export const readProcessOwnershipFacts = async (
     signal,
     credentialPids,
   );
-  // An ENOENT/ESRCH environment failure can race with process exit while
-  // /proc/PID/stat is still readable. Do not treat the token error itself as
-  // proof of exit: ask the native identity owner again, which corroborates a
-  // missing procfs entry with signal-zero ESRCH. Keep the previous live
-  // observation if the refresh is unreadable; PID reuse remains a mismatch.
   let finalObservedAfter = observedAfter;
-  if ((host.platform ?? process.platform) === "linux") {
+  if ((host.platform ?? HOST_PLATFORM.platform) === "linux") {
     const disappearing = processes.filter(({ pid }) => {
       const token = tokens.get(pid);
       return (
@@ -1006,8 +987,6 @@ export const readProcessOwnershipFacts = async (
           before?.state === "readable" &&
           after?.state === "readable"
         ) {
-          // A recycled PID (including a zombie replacement) is not proof of
-          // the original process exit. Keep its ownership unresolved.
           if (before.identity !== after.identity)
             confirmed.set(pid, {
               state: "unavailable",
@@ -1074,16 +1053,11 @@ export const readProcessOwnershipFacts = async (
   return facts;
 };
 
-/** Re-reads after a live fact's run token was unavailable. */
 export const TOKEN_READ_RETRY_ATTEMPTS = 3;
-/** Delay before each re-read. */
 export const TOKEN_READ_RETRY_DELAY_MS = 40;
 
-/** Which process a token re-read describes; the caller owns the run token. */
 export type TokenReobservationScope =
-  /** A sweep classifies whichever process now holds each PID. */
   | { readonly generation: "current" }
-  /** A pre-signal check stays on the generation it first read. */
   | { readonly generation: "first-observed"; readonly runId: string };
 
 /**
@@ -1146,8 +1120,6 @@ export const reobserveUnavailableTokenFacts = async (
           reason: "process_identity_changed_during_token_reread",
         },
       };
-    // An inconclusive read keeps an unreadable fact for the next attempt but
-    // replaces an owned one, so stale membership cannot authorize a signal.
     return next.state === "same-generation" || fact.token.state === "readable"
       ? next
       : fact;
@@ -1172,19 +1144,28 @@ export const reobserveUnavailableTokenFacts = async (
   return current;
 };
 
-/** Create the operating-system process inspector for an explicit host context. */
+const procfsEntryVanished = (cause: unknown): boolean =>
+  cause instanceof Error &&
+  "code" in cause &&
+  (cause.code === "ENOENT" || cause.code === "ESRCH");
+
 export const createSystemProcessOwnershipHost = (
-  platform: NodeJS.Platform = process.platform,
+  platform: NodeJS.Platform,
   hostEnvironment: NodeJS.ProcessEnv = process.env,
   options: {
-    /** Override the compiler executable used by the Darwin native reader. */
     readonly darwinCompiler?: DarwinProcessReaderCompiler;
-    /** Override the caller-owned module cache used compiling that helper. */
     readonly darwinModuleCachePath?: string;
-    /** Deadline for Darwin ownership-helper compilation. */
     readonly compileTimeoutMs?: number;
+    readonly linuxPsLocations?: readonly string[];
   } = {},
 ): ProcessOwnershipHost => {
+  const selectPs = () =>
+    resolveSystemPs(
+      platform,
+      options.linuxPsLocations === undefined
+        ? {}
+        : { linuxLocations: options.linuxPsLocations },
+    );
   const darwinModuleCachePath =
     options.darwinModuleCachePath ??
     hostEnvironment.REA_DARWIN_MODULE_CACHE_PATH;
@@ -1219,13 +1200,12 @@ export const createSystemProcessOwnershipHost = (
             : { compileTimeoutMs: options.compileTimeoutMs }),
         })
       : undefined;
-  const listProcesses = async (signal?: AbortSignal) => {
-    if (platform === "win32") return [];
+  const listProcessesWith = async (ps: SystemPs, signal?: AbortSignal) => {
     let stdout: string;
     try {
       ({ stdout } = await execFileOutput(
-        "ps",
-        ["-axo", "pid=,ppid=,pgid=,uid=,stat=,command="],
+        ps.command,
+        PROCESS_INVENTORY_PS_ARGUMENTS,
         {
           env: hostEnvironment,
           stopSignal: "SIGTERM",
@@ -1269,13 +1249,42 @@ export const createSystemProcessOwnershipHost = (
           return undefined;
         }
       };
+      const LINUX_PROC_INSPECTION_CONCURRENCY = 48;
+
+      const allSettledBounded = async <T, U>(
+        items: readonly T[],
+        concurrency: number,
+        fn: (item: T, index: number) => Promise<U>,
+      ): Promise<PromiseSettledResult<U>[]> => {
+        const results = new Array<PromiseSettledResult<U>>(items.length);
+        if (items.length === 0) return results;
+        let next = 0;
+        const worker = async (): Promise<void> => {
+          while (next < items.length) {
+            const index = next++;
+            try {
+              const value = await fn(items[index]!, index);
+              results[index] = { status: "fulfilled", value };
+            } catch (reason: unknown) {
+              results[index] = { status: "rejected", reason };
+            }
+          }
+        };
+        await Promise.all(
+          Array.from({ length: Math.min(concurrency, items.length) }, worker),
+        );
+        return results;
+      };
+
       const physicalReadFailures: {
         pid: number;
         requestIndex: number;
         cause: unknown;
       }[] = [];
-      const results = await Promise.allSettled(
-        processes.map(async ({ pid }, requestIndex) => {
+      const results = await allSettledBounded(
+        processes,
+        LINUX_PROC_INSPECTION_CONCURRENCY,
+        async ({ pid }, requestIndex) => {
           if (!Number.isSafeInteger(pid) || pid <= 0)
             return [
               pid,
@@ -1304,6 +1313,9 @@ export const createSystemProcessOwnershipHost = (
               state: "readable" as const,
               identity: `linux-starttime:${facts.startTime}`,
               ...(facts.name === "" ? {} : { name: facts.name }),
+              ...(facts.kernelThread === true
+                ? { kernelThread: true as const }
+                : {}),
               ...(effectiveUid === undefined ? {} : { effectiveUid }),
               ...(environmentRestriction === undefined
                 ? {}
@@ -1342,13 +1354,13 @@ export const createSystemProcessOwnershipHost = (
               );
             } catch (cause: unknown) {
               rethrowInspectionFailure(cause);
+              if (procfsEntryVanished(cause)) throw cause;
               return [pid, readableIdentity(parsed)] as const;
             }
             assertProcessOwnershipInspectionActive(signal);
             const uids = parseLinuxProcessIds(status, "Uid");
             if (uids === undefined)
               return [pid, readableIdentity(parsed)] as const;
-            // procfs reports root ownership of environ while a process is non-dumpable.
             let procfsOwnerUid: number | undefined;
             try {
               procfsOwnerUid = (await statPath(`/proc/${String(pid)}/environ`))
@@ -1383,8 +1395,6 @@ export const createSystemProcessOwnershipHost = (
               }
               assertProcessOwnershipInspectionActive(signal);
               if (userNamespaceDiffers === undefined) {
-                // ns/user readlink shares environ's ptrace check. A differing
-                // readable UID map can still establish distinct namespaces.
                 const targetUidMap = await readUidMap(
                   `/proc/${String(pid)}/uid_map`,
                 );
@@ -1411,6 +1421,7 @@ export const createSystemProcessOwnershipHost = (
               );
             } catch (cause: unknown) {
               rethrowInspectionFailure(cause);
+              if (procfsEntryVanished(cause)) throw cause;
               return [pid, readableIdentity(parsed)] as const;
             }
             assertProcessOwnershipInspectionActive(signal);
@@ -1435,11 +1446,7 @@ export const createSystemProcessOwnershipHost = (
             ] as const;
           } catch (cause: unknown) {
             rethrowInspectionFailure(cause);
-            if (
-              cause instanceof Error &&
-              "code" in cause &&
-              (cause.code === "ENOENT" || cause.code === "ESRCH")
-            ) {
+            if (procfsEntryVanished(cause)) {
               assertProcessOwnershipInspectionActive(signal);
               let presenceProbeFailure: unknown;
               let presenceProbeSucceeded = false;
@@ -1481,7 +1488,7 @@ export const createSystemProcessOwnershipHost = (
               { state: "unavailable", reason: errorMessage(cause) } as const,
             ] as const;
           }
-        }),
+        },
       );
       const observations = new Map<number, ProcessIdentityObservation>();
       const failures: { pid: number; requestIndex: number; cause: unknown }[] =
@@ -1518,9 +1525,24 @@ export const createSystemProcessOwnershipHost = (
       );
     }
   };
-  const safeListProcesses = async (signal?: AbortSignal) => {
+  const listProcesses = async (signal?: AbortSignal) => {
+    if (platform === "win32") return [];
+    const ps = await selectPs();
     try {
-      return await listProcesses(signal);
+      return await listProcessesWith(ps, signal);
+    } catch (cause: unknown) {
+      rethrowInspectionFailure(cause);
+      throw new ProcessTableInspectionError(
+        ps.command,
+        PROCESS_INVENTORY_PS_ARGUMENTS,
+        cause,
+      );
+    }
+  };
+  const safeListProcesses = async (signal?: AbortSignal) => {
+    const ps = await selectPs();
+    try {
+      return await listProcessesWith(ps, signal);
     } catch (cause: unknown) {
       rethrowInspectionFailure(cause);
       const failure = execFileOutputFailure(cause);
@@ -1528,8 +1550,7 @@ export const createSystemProcessOwnershipHost = (
         spawnCapacityExhausted(failure) ||
         (typeof cause === "object" &&
           cause !== null &&
-          typeof Reflect.get(cause, "code") === "string" &&
-          HOST_SPAWN_CAPACITY_CODES.has(Reflect.get(cause, "code") as string))
+          launchExhaustedResource(Reflect.get(cause, "code")) !== undefined)
       )
         throw cause;
       const rawCode =
@@ -1542,10 +1563,15 @@ export const createSystemProcessOwnershipHost = (
         throw new LinuxOwnedProcessPrerequisiteError(cause, {
           missing: systemCode === "ENOENT",
           systemCode,
+          ps,
         });
       throw new ProcessAdmissionError(
         "baseline_unavailable",
-        systemCode === undefined ? undefined : { system_code: systemCode },
+        {
+          ...(systemCode === undefined ? {} : { system_code: systemCode }),
+          ps_command: ps.command,
+          ps_source: ps.source,
+        },
         { cause },
       );
     }
@@ -1560,22 +1586,27 @@ export const createSystemProcessOwnershipHost = (
       ({ pid }) => identities.get(pid)?.state !== "readable",
     );
     if (unreadable.length > 0) {
+      const unreadablePids = new Set(unreadable.map(({ pid }) => pid));
       const stillLive = liveProcesses(await safeListProcesses(signal)).filter(
-        ({ pid }) => unreadable.some((entry) => entry.pid === pid),
+        ({ pid }) => unreadablePids.has(pid),
       );
       const retried = await processIdentities(stillLive, signal);
       identities = new Map([...identities, ...retried]);
       const unresolved = stillLive.filter(
         ({ pid }) => identities.get(pid)?.state !== "readable",
       );
-      const liveAfterRetry = liveProcesses(await safeListProcesses(signal));
-      const stillUnresolved = unresolved.filter(({ pid }) =>
-        liveAfterRetry.some((entry) => entry.pid === pid),
-      );
-      if (stillUnresolved.length > 0)
-        throw new ProcessAdmissionError("identity_snapshot_unavailable", {
-          live_processes: stillUnresolved.length,
-        });
+      if (unresolved.length > 0) {
+        const liveAfterRetryPids = new Set(
+          liveProcesses(await safeListProcesses(signal)).map(({ pid }) => pid),
+        );
+        const stillUnresolved = unresolved.filter(({ pid }) =>
+          liveAfterRetryPids.has(pid),
+        );
+        if (stillUnresolved.length > 0)
+          throw new ProcessAdmissionError("identity_snapshot_unavailable", {
+            live_processes: stillUnresolved.length,
+          });
+      }
     }
     return processes.map(({ pid }) => {
       const observation = identities.get(pid);
@@ -1588,8 +1619,10 @@ export const createSystemProcessOwnershipHost = (
   };
   return {
     platform,
-    prepare: async (signal) => {
-      await darwinTokens?.prepare(signal);
+    prepare: async (signal, purpose) => {
+      if (purpose === "discovery")
+        await darwinTokens?.checkPrerequisites(signal);
+      else await darwinTokens?.prepare(signal);
       if (platform === "linux") {
         const processes = await safeListProcesses(signal);
         if (!processes.some(({ pid }) => pid === process.pid))
@@ -1632,7 +1665,7 @@ export const createSystemProcessOwnershipHost = (
         return environment;
       }
       const { stdout } = await execFileOutput(
-        "ps",
+        (await selectPs()).command,
         ["eww", "-p", String(pid)],
         {
           env: hostEnvironment,
@@ -1678,13 +1711,10 @@ export const createSystemProcessOwnershipHost = (
   };
 };
 
-export const systemProcessOwnershipHost = createSystemProcessOwnershipHost();
+export const systemProcessOwnershipHost = createSystemProcessOwnershipHost(
+  HOST_PLATFORM.platform,
+);
 
-/**
- * Observe a live PID's start identity, optionally binding it to an owned run.
- * Token validation is bracketed by identity reads so PID reuse cannot supply
- * the first identity of a different process for an owned launch.
- */
 export const observeProcessStartIdentity = async (
   pid: number,
   host: ProcessOwnershipHost = systemProcessOwnershipHost,
@@ -1692,23 +1722,19 @@ export const observeProcessStartIdentity = async (
 ): Promise<ProcessIdentityObservation | undefined> => {
   if (host.processIdentities === undefined)
     return { state: "unavailable", reason: "process identity is unsupported" };
-  const identity: ProcessIdentityObservation = (
-    await host.processIdentities([{ pid }])
-  ).get(pid) ?? {
-    state: "unavailable",
-    reason: "process identity was not returned",
-  };
-  if (identity.state === "absent" || processIdentityHasExited(identity))
-    return undefined;
+  const identity = liveProcessIdentity(
+    (await host.processIdentities([{ pid }])).get(pid) ?? {
+      state: "unavailable",
+      reason: "process identity was not returned",
+    },
+  );
+  if (identity === undefined) return undefined;
   if (expectedRunId === undefined || identity.state !== "readable")
     return identity;
   const process = (await host.listProcesses()).find(
     (entry) => entry.pid === pid,
   );
   let token: ProcessRunTokenObservation | undefined;
-  // Darwin's environment() admits a token only after `ps` lists the PID.
-  // The native reader already observed this live identity by PID, so an
-  // omitted row uses that reader directly instead of another process table.
   if (process === undefined && host.runTokens !== undefined)
     token = (await host.runTokens([{ pid }])).get(pid);
   if (token === undefined) {
@@ -1738,24 +1764,44 @@ export const observeProcessStartIdentity = async (
       };
 };
 
-/** Confirm whether the process that held an authenticated bridge has exited. */
+const liveProcessIdentity = (
+  identity: ProcessIdentityObservation,
+): ProcessIdentityObservation | undefined =>
+  identity.state === "absent" || processIdentityHasExited(identity)
+    ? undefined
+    : identity;
+
 export const observeProcessStartIdentityExit = async (
   pid: number,
   expectedIdentity: string,
   host: ProcessOwnershipHost = systemProcessOwnershipHost,
-): Promise<"exited" | "present" | "unverified"> => {
+): Promise<"exited" | "exiting" | "present" | "unverified"> => {
   try {
-    const observed = await observeProcessStartIdentity(pid, host);
+    let observed = await observeProcessStartIdentity(pid, host);
+    if (
+      observed?.state === "readable" &&
+      observed.identity === expectedIdentity
+    ) {
+      const settled = (
+        await settleExitingProcessIdentities(
+          [{ pid }],
+          host,
+          new Map([[pid, observed]]),
+        )
+      ).get(pid);
+      observed =
+        settled === undefined ? observed : liveProcessIdentity(settled);
+    }
     if (observed === undefined) return "exited";
     if (observed.state !== "readable") return "unverified";
-    return observed.identity === expectedIdentity ? "present" : "exited";
+    if (observed.identity !== expectedIdentity) return "exited";
+    return processIdentityIsExiting(observed) ? "exiting" : "present";
   } catch (cause: unknown) {
     rethrowInspectionFailure(cause);
     return "unverified";
   }
 };
 
-/** Revalidate a launch-time start identity immediately before signaling a PID. */
 export const signalProcessWithStartIdentity = async (
   pid: number,
   expectedIdentity: string,
@@ -1779,17 +1825,14 @@ export const signalProcessWithStartIdentity = async (
   }
 };
 
-/** Actionable remediation when Linux `ps` is missing or incompatible. */
-export const LINUX_PROCESS_OWNERSHIP_REMEDIATION =
-  "Install your distribution's procps or procps-ng package, or put a procps-compatible ps on REA's PATH, then retry.";
+export const LINUX_PROCESS_OWNERSHIP_REMEDIATION = `Install your distribution's procps or procps-ng package so a procps-compatible ps exists at ${LINUX_SYSTEM_PS_LOCATIONS.join(", ")}; REA uses its own PATH only when none of those exists. Then retry.`;
 
-/** Options describing why Linux process ownership inspection could not run `ps`. */
 export interface LinuxOwnedProcessPrerequisiteOptions {
   readonly missing?: boolean;
   readonly systemCode?: string | undefined;
+  readonly ps?: SystemPs;
 }
 
-/** Refusal before an owned launch when Linux `ps` is missing or incompatible. */
 export class LinuxOwnedProcessPrerequisiteError extends AnalysisCapabilityUnavailableError {
   readonly systemCode: string | undefined;
   readonly admissionCode: string | undefined;
@@ -1821,16 +1864,18 @@ export class LinuxOwnedProcessPrerequisiteError extends AnalysisCapabilityUnavai
       admissionCode === undefined &&
       (options.missing ??
         (resolvedCode === "ENOENT" || resolvedCode === undefined));
+    const ran =
+      options.ps === undefined ? "" : ` (ran ${describeSystemPs(options.ps)})`;
     const reason =
       admissionCode !== undefined || isMissing
-        ? `Linux process ownership inspection requires a procps-compatible ps on REA's PATH before launching a child: ${errorMessage(cause)}`
+        ? `Linux process ownership inspection requires a procps-compatible ps before launching a child: ${errorMessage(cause)}${ran}`
         : resolvedCode !== undefined
-          ? `Linux process ownership inspection failed to execute ps (${resolvedCode}): ${errorMessage(cause)}`
-          : `Linux process ownership inspection could not obtain the process table using ps: ${errorMessage(cause)}`;
+          ? `Linux process ownership inspection failed to execute ps (${resolvedCode}): ${errorMessage(cause)}${ran}`
+          : `Linux process ownership inspection could not obtain the process table using ps: ${errorMessage(cause)}${ran}`;
     const remediation =
       admissionCode !== undefined
         ? processOwnershipAdmissionRecovery(admissionCode, "linux")
-        : isMissing
+        : isMissing || typeof rawCode === "number"
           ? LINUX_PROCESS_OWNERSHIP_REMEDIATION
           : processOwnershipAdmissionRecovery(
               "baseline_unavailable",
@@ -1847,6 +1892,9 @@ export class LinuxOwnedProcessPrerequisiteError extends AnalysisCapabilityUnavai
           ? {}
           : { admission_code: admissionCode }),
         ...(resolvedCode === undefined ? {} : { system_code: resolvedCode }),
+        ...(options.ps === undefined
+          ? {}
+          : { ps_command: options.ps.command, ps_source: options.ps.source }),
       },
     });
     this.systemCode = resolvedCode;
@@ -1854,15 +1902,13 @@ export class LinuxOwnedProcessPrerequisiteError extends AnalysisCapabilityUnavai
   }
 }
 
-/** Actionable remediation for Darwin process ownership inspection preparation failure. */
 export const DARWIN_PROCESS_OWNERSHIP_REMEDIATION =
   "Check the selected Xcode or Command Line Tools and Swift compiler configuration, then restart REA and retry.";
 
-/** Actionable recovery guidance for process ownership admission failures. */
 export const processOwnershipAdmissionRecovery = (
   code: string,
   platform: NodeJS.Platform = systemProcessOwnershipHost.platform ??
-    process.platform,
+    HOST_PLATFORM.platform,
   systemCode?: string,
 ): string => {
   if (code === "identity_snapshot_unavailable")
@@ -1876,23 +1922,23 @@ export const processOwnershipAdmissionRecovery = (
   if (code === "baseline_unavailable") {
     if (systemCode === "ENOENT")
       return platform === "darwin"
-        ? "Ensure ps is available on PATH and process ownership inspection is supported on macOS before launching captured children."
+        ? "Ensure /bin/ps runs and process ownership inspection is supported on macOS before launching captured children."
         : LINUX_PROCESS_OWNERSHIP_REMEDIATION;
     if (systemCode !== undefined)
       return `Verify host process table inspection can execute ps (${systemCode}) before launching captured children, then retry.`;
     return platform === "darwin"
-      ? "Ensure ps is available on PATH and process ownership inspection is supported on macOS before launching captured children."
+      ? "Ensure /bin/ps runs and process ownership inspection is supported on macOS before launching captured children."
       : "Ensure process ownership inspection is supported on the host platform before launching captured children.";
   }
   return "Verify host process ownership inspection prerequisites before retrying.";
 };
 
-/** Prepare native token inspection before REA launches a captured child. */
 export const prepareProcessOwnershipInspection = async (
   signal?: AbortSignal,
+  purpose: ProcessInspectionPurpose = "launch",
 ): Promise<void> => {
   assertProcessOwnershipInspectionActive(signal);
-  await systemProcessOwnershipHost.prepare?.(signal);
+  await systemProcessOwnershipHost.prepare?.(signal, purpose);
   assertProcessOwnershipInspectionActive(signal);
 };
 
@@ -1909,11 +1955,7 @@ const processIsGone = async (
     return !liveProcesses(processes).some((process) => process.pid === pid);
   } catch (cause: unknown) {
     rethrowInspectionFailure(cause);
-    // A failed optional probe cannot establish that the process exited.
     void cause;
     return false;
   }
 };
-
-export const errorMessage = (cause: unknown): string =>
-  cause instanceof Error ? cause.message : String(cause);

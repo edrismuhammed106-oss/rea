@@ -10,17 +10,15 @@ import {
   unlink,
   type FileHandle,
 } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 
 import {
   ArtifactFileCleanupFailure,
   bindArtifactFileCleanup,
   withArtifactFileHandle,
-} from "../artifacts/ArtifactFileOperation.js";
-import type {
-  ArtifactResourceScope,
-  ArtifactResourceOwner,
-} from "../artifacts/ArtifactResourceScope.js";
+  type ArtifactResourceScope,
+  type ArtifactResourceOwner,
+} from "../resources/index.js";
 import { homeDirectoryFromEnvironment } from "../config/homeDirectory.js";
 import { ProviderAdapterError } from "../domain/providerAdapterError.js";
 import { AnalysisError } from "../domain/analysisErrorBase.js";
@@ -35,27 +33,24 @@ import {
   readStableFileBytes,
 } from "../filesystem/readStableFileBytes.js";
 import { RegularFileChangedError } from "../filesystem/RegularFile.js";
+import { xdgBase } from "./XdgBase.js";
+import { decodeStrictUtf8 } from "../domain/strictUtf8.js";
 
-/** The most bytes a secret file of at most `characters` may hold: those in UTF-8 and a line break. */
 const maxFileBytes = (characters: number) => characters * 4 + 2;
 
-/** The folder of secret files on the build host: `rea/build-secrets` under the XDG config folder, or `~/.config`. */
 export const buildSecretsDirectory = (
   environment: Readonly<NodeJS.ProcessEnv>,
-  platform: NodeJS.Platform = process.platform,
+  platform: NodeJS.Platform,
 ): string => {
-  const xdg = environment.XDG_CONFIG_HOME;
-  const root =
-    xdg !== undefined && isAbsolute(xdg)
-      ? xdg
-      : join(homeDirectoryFromEnvironment(environment, platform), ".config");
+  const root = xdgBase(environment.XDG_CONFIG_HOME, () =>
+    join(homeDirectoryFromEnvironment(environment, platform), ".config"),
+  );
   return join(root, "rea", "build-secrets");
 };
 
 const errorCode = (cause: unknown): unknown =>
   (cause as { code?: unknown } | null)?.code;
 
-/** Transfer the descriptor lease without retaining secret values in the error. */
 const secretFileCleanupFailure = (
   path: string,
   cause: ArtifactFileCleanupFailure,
@@ -80,7 +75,6 @@ const secretFileCleanupFailure = (
   return error;
 };
 
-/** Why the folder cannot hold secrets REA reads, or undefined: it must be a real folder, not a link. */
 const folderRefusal = async (
   directory: string,
 ): Promise<string | undefined> => {
@@ -97,7 +91,6 @@ const folderRefusal = async (
   return entry.isDirectory() ? undefined : `${directory} is not a folder`;
 };
 
-/** A handle's secret from its own regular file, readable by no one else unless only searched for; a refusal never quotes it. */
 export const readBuildSecretFile = async (
   directory: string,
   handle: string,
@@ -126,7 +119,6 @@ export const readBuildSecretFile = async (
   let file: FileHandle;
   let result: Result<string, string> | undefined;
   try {
-    // No link is followed, and a FIFO in its place cannot hold the open.
     file = await open(
       path,
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -177,7 +169,7 @@ export const readBuildSecretFile = async (
         );
         let text: string;
         try {
-          text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+          text = decodeStrictUtf8(bytes, "strip-signature");
         } catch {
           result = err(`${path} is not UTF-8 text.`);
           return;
@@ -210,7 +202,6 @@ export const readBuildSecretFile = async (
   return result;
 };
 
-/** The handles the folder holds files for; only a missing folder is empty. */
 export const listBuildSecretHandles = async (
   directory: string,
 ): Promise<string[]> => {
@@ -239,7 +230,6 @@ export const listBuildSecretHandles = async (
     .sort();
 };
 
-/** Write a new secret file only its owner reads, in a folder only they enter, never through a link, its name given only once it is whole; false, giving it none, when the handle already has a file. */
 export const writeBuildSecretFile = async (
   directory: string,
   handle: string,
@@ -249,7 +239,6 @@ export const writeBuildSecretFile = async (
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const refusal = await folderRefusal(directory);
   if (refusal !== undefined) throw new Error(refusal);
-  // Written under a name no handle takes, then linked to the handle's, which fails if it has a file: no reader sees one half written.
   const pending = join(directory, `.${handle}.${randomUUID()}`);
   const file = await open(
     pending,

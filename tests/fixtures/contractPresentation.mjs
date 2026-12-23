@@ -10,8 +10,8 @@ import { TOOL_CONTRACTS } from "../../dist/contracts/toolContracts.js";
 import { parseConfig } from "../../dist/config/parseConfig.js";
 import { createBinarySession } from "../../dist/composition/binary.js";
 
-// Mutate only this child's presentation arrays, before importing registration.
-if (process.argv[2] === "reversed") {
+const reversed = process.argv[2] === "reversed";
+if (reversed) {
   for (const contracts of [
     BROWSER_TOOL_CONTRACTS,
     BROWSER_SCENARIO_TOOL_CONTRACTS,
@@ -25,7 +25,7 @@ const { createServer } = await import("../../dist/server/createServer.js");
 const config = parseConfig({});
 if (!config.ok) throw config.error;
 const session = createBinarySession(config.value, silentLogger, {});
-const server = createServer({ kind: "session", session });
+const server = createServer({ kind: "session", session }, { environment: {} });
 const client = new Client({ name: "contract-presentation", version: "1" });
 const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 await withVerifierCleanup(async () => {
@@ -33,14 +33,17 @@ await withVerifierCleanup(async () => {
   await client.connect(clientTransport);
   const catalog = await client.listTools();
   const responses = [];
-  for (const contract of [
-    ...BROWSER_TOOL_CONTRACTS,
-    ...BROWSER_SCENARIO_TOOL_CONTRACTS,
-    ...ELECTRON_TOOL_CONTRACTS.filter(
-      ({ name }) => name !== "analyze_javascript_application",
-    ),
-    ...JAVASCRIPT_RUNTIME_OBSERVATION_TOOL_CONTRACTS,
-  ]) {
+  const handlerContracts = reversed
+    ? [
+        ...BROWSER_TOOL_CONTRACTS,
+        ...BROWSER_SCENARIO_TOOL_CONTRACTS,
+        ...ELECTRON_TOOL_CONTRACTS.filter(
+          ({ name }) => name !== "analyze_javascript_application",
+        ),
+        ...JAVASCRIPT_RUNTIME_OBSERVATION_TOOL_CONTRACTS,
+      ]
+    : [];
+  for (const contract of handlerContracts) {
     const example = contract.examples[0];
     if (example === undefined)
       throw new Error(`Missing example for ${contract.name}`);
@@ -52,7 +55,10 @@ await withVerifierCleanup(async () => {
       }),
     });
   }
-  process.stdout.write(JSON.stringify({ catalog: catalog.tools, responses }));
+  const presentationOrder = TOOL_CONTRACTS.map(({ name }) => name);
+  process.stdout.write(
+    JSON.stringify({ presentationOrder, catalog: catalog.tools, responses }),
+  );
 }, [
   () => client.close(),
   () => server.close(),

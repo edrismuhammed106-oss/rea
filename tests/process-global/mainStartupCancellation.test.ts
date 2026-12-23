@@ -1,7 +1,8 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, expect, it, vi } from "vitest";
-import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+import { phaseArrival, phaseGate } from "../support/lifecycleHarness.js";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from "@modelcontextprotocol/server";
 import type { BinarySession } from "../../src/application/binary/BinarySession.js";
 import type { BinaryTarget } from "../../src/domain/binaryTargetTypes.js";
@@ -10,13 +11,11 @@ import { ProviderCleanupError } from "../../src/domain/providerCleanupError.js";
 import { err, ok } from "../../src/domain/result.js";
 import { run } from "../../src/main.js";
 import { registerProcessShutdown } from "../../src/main/processShutdown.js";
+import { DrainingStdioTransport } from "../../src/main/DrainingStdioTransport.js";
+import type { McpServe } from "../../src/main/types.js";
 import { ownStdioStartupInput } from "../../src/main/StdioStartupInput.js";
 import { MCP_SHUTDOWN_FAILED } from "../../src/main/messages.js";
-import { awaitAcknowledgement } from "../fixtures/lifecycleAcknowledgement.js";
-import {
-  createDeferred,
-  createTestBinarySession,
-} from "../fixtures/binarySession.js";
+import { createTestBinarySession } from "../fixtures/binarySession.js";
 
 const control = vi.hoisted(() => ({
   session: undefined as BinarySession | undefined,
@@ -67,12 +66,12 @@ it.each([
     const session = sessionOwner();
     const input = new PassThrough();
     const signals = new EventEmitter();
-    const entered = createDeferred<AbortSignal>();
+    const initialOpen = phaseArrival<AbortSignal>();
     vi.spyOn(session, "open").mockImplementation(async (_path, options) => {
       const signal = options?.signal;
       if (signal === undefined)
         throw new Error("Initial open has no cancellation owner");
-      entered.resolve(signal);
+      initialOpen.arrive(signal);
       await new Promise<void>((resolve) =>
         signal.addEventListener("abort", () => resolve(), { once: true }),
       );
@@ -106,16 +105,10 @@ it.each([
       writeStderr: (text) => output.push(text),
       setExitCode: () => {},
       registerShutdown: (handler) =>
-        registerProcessShutdown(handler, { signals, stdin: input }),
+        registerProcessShutdown(handler, { signals }),
     });
     try {
-      await awaitAcknowledgement(
-        entered.promise.then(() => undefined),
-        pending,
-        "initial target open",
-        10_000,
-      );
-      const signal = await entered.promise;
+      const signal = await initialOpen.reached(pending, "initial target open");
       expect(signals.listenerCount("SIGINT")).toBe(1);
       expect(signals.listenerCount("SIGTERM")).toBe(1);
       if (trigger === "EOF") input.end();
@@ -154,7 +147,7 @@ it.each([
   },
 );
 
-it.each(["optional", "late-handle"] as const)(
+it.each(["optional", "abrupt-close", "late-handle"] as const)(
   "closes resources settling after startup cancellation at %s",
   async (stage) => {
     const session = sessionOwner();
@@ -162,12 +155,10 @@ it.each(["optional", "late-handle"] as const)(
     const closeSession = vi.spyOn(session, "close").mockResolvedValue(ok(null));
     const input = new PassThrough();
     const signals = new EventEmitter();
-    const entered = createDeferred<void>();
-    const release = createDeferred<void>();
+    const startupStage = phaseGate();
     const closeHandle = vi.fn(async () => {});
     const serve = vi.fn(async () => {
-      entered.resolve();
-      await release.promise;
+      await startupStage.hold();
       return { close: closeHandle };
     });
     const pending = run({
@@ -175,36 +166,38 @@ it.each(["optional", "late-handle"] as const)(
       stdin: input,
       serve,
       loadOptionalProviders: async () => {
-        if (stage === "optional") {
-          entered.resolve();
-          await release.promise;
+        if (stage !== "late-handle") {
+          await startupStage.hold();
         }
         return {};
       },
       writeStderr: () => {},
       setExitCode: () => {},
       registerShutdown: (handler) =>
-        registerProcessShutdown(handler, { signals, stdin: input }),
+        registerProcessShutdown(handler, { signals }),
     });
     try {
-      await awaitAcknowledgement(
-        entered.promise,
-        pending,
-        "startup stage",
-        10_000,
-      );
+      await startupStage.reached(pending, "startup stage");
       if (stage === "optional") {
         await new Promise<void>((resolve) => {
           input.once("end", resolve);
           input.end();
         });
+      } else if (stage === "abrupt-close") {
+        await new Promise<void>((resolve) => {
+          input.once("close", resolve);
+          input.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n');
+          input.destroy();
+        });
       } else signals.emit("SIGTERM");
       expect(closeHandle).not.toHaveBeenCalled();
       expect(closeSession).not.toHaveBeenCalled();
-      release.resolve();
+      startupStage.release();
       expect(await pending).toBe(0);
-      expect(serve).toHaveBeenCalledTimes(stage === "optional" ? 0 : 1);
-      expect(closeHandle).toHaveBeenCalledTimes(stage === "optional" ? 0 : 1);
+      expect(serve).toHaveBeenCalledTimes(stage === "late-handle" ? 1 : 0);
+      expect(closeHandle).toHaveBeenCalledTimes(
+        stage === "late-handle" ? 1 : 0,
+      );
       expect(closeSession).toHaveBeenCalledTimes(1);
       expect(closeSession).toHaveBeenCalledWith({
         retainProviderDocuments: true,
@@ -212,12 +205,100 @@ it.each(["optional", "late-handle"] as const)(
       expect(signals.listenerCount("SIGINT")).toBe(0);
     } finally {
       signals.emit("SIGTERM");
-      release.resolve();
+      startupStage.release();
       input.destroy();
       await pending.catch(() => undefined);
     }
   },
 );
+
+it("answers buffered startup requests after stdin ends during optional loading", async () => {
+  const session = sessionOwner();
+  const sessionClosed = phaseArrival();
+  vi.spyOn(session, "close").mockImplementation(async () => {
+    sessionClosed.arrive();
+    return ok(null);
+  });
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const signals = new EventEmitter();
+  const startupStage = phaseGate();
+  const replies: Buffer[] = [];
+  output.on("data", (chunk: Buffer) => replies.push(chunk));
+  let transport: DrainingStdioTransport | undefined;
+  const serve = vi.fn<McpServe>((factory, { bufferedStdin, ...options }) => {
+    transport = new DrainingStdioTransport(input, output, { bufferedStdin });
+    return serveStdio(factory, { ...options, transport });
+  });
+  const pending = run({
+    env: {
+      REA_MCP_TOOL_CATALOG_PROFILE: "hot-cold",
+      REA_MCP_TOOL_FAMILIES: "session",
+      REA_LOG_LEVEL: "silent",
+    },
+    stdin: input,
+    serve,
+    loadOptionalProviders: async () => {
+      await startupStage.hold();
+      return {};
+    },
+    writeStderr: () => {},
+    setExitCode: () => {},
+    registerShutdown: (handler) =>
+      registerProcessShutdown(handler, { signals }),
+  });
+  try {
+    await startupStage.reached(
+      pending,
+      "optional loading before stdio handoff",
+    );
+    await new Promise<void>((resolve) => {
+      input.once("end", resolve);
+      input.end(
+        [
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-11-25",
+              capabilities: {},
+              clientInfo: { name: "startup-eof", version: "1" },
+            },
+          },
+          { jsonrpc: "2.0", method: "notifications/initialized" },
+          { jsonrpc: "2.0", id: 2, method: "ping" },
+        ]
+          .map((request) => JSON.stringify(request) + "\n")
+          .join(""),
+      );
+    });
+    startupStage.release();
+    expect(await pending).toBe(0);
+    expect(serve).toHaveBeenCalledTimes(1);
+    await sessionClosed.reached(new Promise<never>(() => {}), "stdio drain");
+    const messages = Buffer.concat(replies)
+      .toString("utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as unknown);
+    expect(messages).toEqual([
+      expect.objectContaining({
+        id: 1,
+        result: expect.objectContaining({ serverInfo: expect.any(Object) }),
+      }),
+      { jsonrpc: "2.0", id: 2, result: {} },
+    ]);
+    await expect.poll(() => signals.listenerCount("SIGTERM")).toBe(0);
+  } finally {
+    startupStage.release();
+    signals.emit("SIGTERM");
+    await transport?.close();
+    input.destroy();
+    output.destroy();
+    await pending.catch(() => undefined);
+  }
+});
 
 it("hands exact startup bytes to the installed SDK framing owner", async () => {
   const input = new PassThrough();
@@ -241,20 +322,21 @@ it("hands exact startup bytes to the installed SDK framing owner", async () => {
   input.write(request.subarray(request.indexOf(Buffer.from("🚀")) + 1));
   input.write(ping.subarray(0, 11));
   await new Promise<void>((resolve) => setImmediate(resolve));
-  owner.handoff();
-  const raw: Buffer[] = [];
-  input.on("data", (chunk: Buffer) => raw.push(chunk));
+  const bufferedStdin = owner.handoff();
+  expect(
+    Buffer.concat(bufferedStdin).equals(
+      Buffer.concat([request, ping.subarray(0, 11)]),
+    ),
+  ).toBe(true);
   const messages: unknown[] = [];
-  const transport = new StdioServerTransport(input, output);
+  const transport = new DrainingStdioTransport(input, output, {
+    bufferedStdin,
+  });
   transport.onmessage = (message) => messages.push(message);
   try {
     await transport.start();
-    owner.resume();
     input.write(ping.subarray(11));
     await expect.poll(() => messages.length).toBe(2);
-    expect(
-      Buffer.compare(Buffer.concat(raw), Buffer.concat([request, ping])),
-    ).toBe(0);
     expect(messages[0]).toMatchObject({
       params: { clientInfo: { name: "é🚀" } },
     });
@@ -279,6 +361,13 @@ it("bounds raw startup retention by the installed SDK stdio capacity", async () 
       expect.objectContaining({
         _tag: "AnalysisResourceConstraintError",
         resource: "transport",
+        retryable: false,
+        fixedAllowance: expect.objectContaining({
+          name: "The MCP startup stdio buffer capacity",
+          kind: "capture",
+          limit: STDIO_DEFAULT_MAX_BUFFER_SIZE,
+          unit: "bytes",
+        }),
       }),
     );
   } finally {

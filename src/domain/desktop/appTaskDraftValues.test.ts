@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { JsonValue } from "../jsonValue.js";
 import {
   draftOf,
+  jsonStateArchive,
   passing,
   pointerOf,
   statePath,
@@ -13,6 +14,14 @@ import { draftValues } from "./appTaskDraftValues.js";
 import { compactValue } from "./compactValue.js";
 import { resolvePointer } from "./viewPointer.js";
 import { zipEntry, zipView } from "./zipView.js";
+
+const wholeCut = (text: string, limit: number): string => {
+  if (text.length <= limit) return text;
+  const end = /[\uD800-\uDBFF]/u.test(text.charAt(limit - 1))
+    ? limit - 1
+    : limit;
+  return `${text.slice(0, Math.max(0, end))}…`;
+};
 
 it("cuts XML previews after escaping, including entity and surrogate boundaries", () => {
   const element = {
@@ -32,9 +41,8 @@ it("cuts XML previews after escaping, including entity and surrogate boundaries"
     complete.length,
     complete.length + 1,
   ])
-    expect(compactValue(element, limit, "xml")).toBe(
-      complete.length > limit ? `${complete.slice(0, limit)}…` : complete,
-    );
+    expect(compactValue(element, limit, "xml")).toBe(wholeCut(complete, limit));
+  expect(compactValue(element, 11, "xml")).toBe('<n value="…');
   expect(
     compactValue(
       { name: "n", attributes: { value: "&".repeat(1_000_000) }, children: [] },
@@ -48,12 +56,10 @@ it("cuts JSON previews after escaping keys and values", () => {
   const value = { '😀"\n': ["a\n😀\\\ud800"] };
   const complete = JSON.stringify(value);
   for (let limit = 0; limit <= complete.length + 1; limit += 1)
-    expect(compactValue(value, limit, "json")).toBe(
-      complete.length > limit ? `${complete.slice(0, limit)}…` : complete,
-    );
+    expect(compactValue(value, limit, "json")).toBe(wholeCut(complete, limit));
+  expect(compactValue(value, 3, "json")).toBe('{"…');
 });
 
-/** A household book: accounts, payees and categories by key, and operations naming them. */
 const book = (operations: string, note = "Draft", tags = '<tag name="old"/>') =>
   `<book><account key="1" name="Everyday Checking"/><pay key="1" name="Fresh Market"/><pay key="2" name="Landlord"/><cat key="12" name="Rent"/><cat key="44" name="Groceries"/><ope wording="October rent" amount="-1450.00" account="1" payee="2" category="12"/>${operations}<note>${note}</note>${tags}</book>`;
 const GROCERIES =
@@ -67,7 +73,6 @@ describe("draftTaskFiles values", () => {
     const file = xmlDraft(before, after);
 
     expect(file.values_cut).toBe(false);
-    // Text first, so no cut ever drops it.
     expect(file.values.map(({ pointer, kind }) => [kind, pointer])).toEqual([
       ["changed", "/root/children/[name=note]/children/0"],
       ["added", "/root/children/[name=ope][@wording=Weekly groceries]"],
@@ -76,7 +81,6 @@ describe("draftTaskFiles values", () => {
     const [changed, added, removed] = file.values;
     expect(added).toMatchObject({ before: null, after: GROCERIES });
     expect(removed).toMatchObject({ before: '<tag name="old"/>', after: null });
-    // A scalar's before and after are what its pointer reads at each end.
     expect(changed).toMatchObject({ before: "Draft", after: "Final" });
     expect(resolvePointer(xml(before), changed?.pointer ?? "", "xml")).toBe(
       "Draft",
@@ -89,7 +93,6 @@ describe("draftTaskFiles values", () => {
   it("resolves a value that is another element's key, by the attribute's stem where several share it", () => {
     const file = xmlDraft(book(""), book(GROCERIES));
 
-    // account="1" and payee="1" both match a key 1; the attribute's stem picks the element.
     expect(file.values[0]?.refers_to).toEqual([
       {
         attribute: "account",
@@ -169,7 +172,6 @@ describe("draftTaskFiles values budgets", () => {
     );
     expect([many.values.length, many.values_cut]).toEqual([20, true]);
 
-    // Eight changes of 590 characters each overfill a file's 8 KB...
     const wide = (letter: string) => () => letter.repeat(590);
     const files = Object.fromEntries(
       ["a", "b", "c", "d", "e"].map((name) => [
@@ -188,7 +190,6 @@ describe("draftTaskFiles values budgets", () => {
     for (const file of drafted)
       expect(bytes(file.values)).toBeLessThanOrEqual(8 * 1024);
     expect(drafted[0]).toMatchObject({ values_cut: true });
-    // ...and the draft's 24 KB runs out before the last file's.
     expect(
       drafted.reduce((sum, file) => sum + bytes(file.values), 0),
     ).toBeLessThanOrEqual(24 * 1024);
@@ -275,30 +276,12 @@ it("uses the entry format for JSON within an archive", () => {
     children: ["437.8"],
     label: "keep me",
   };
-  const archive = (contents: unknown) => {
-    const bytes = new TextEncoder().encode(JSON.stringify(contents));
-    return zipView(
-      [
-        zipEntry(
-          {
-            name: "state.json",
-            size: bytes.length,
-            compressedSize: bytes.length,
-            method: 8,
-            encrypted: false,
-          },
-          bytes,
-        ),
-      ],
-      1,
-    );
-  };
   const file = draftOf({
     "Documents/state.zip": statePath(
       "document",
       "zip",
-      archive({}),
-      archive({ element }),
+      jsonStateArchive({}),
+      jsonStateArchive({ element }),
     ),
   })[0];
   const value = file?.values.find(({ pointer }) =>
@@ -309,30 +292,12 @@ it("uses the entry format for JSON within an archive", () => {
 });
 
 it("keeps JSON archive edits whose keys resemble XML attributes", () => {
-  const archive = (contents: unknown) => {
-    const bytes = new TextEncoder().encode(JSON.stringify(contents));
-    return zipView(
-      [
-        zipEntry(
-          {
-            name: "state.json",
-            size: bytes.length,
-            compressedSize: bytes.length,
-            method: 8,
-            encrypted: false,
-          },
-          bytes,
-        ),
-      ],
-      1,
-    );
-  };
   const file = draftOf({
     "Documents/state.zip": statePath(
       "document",
       "zip",
-      archive({ title: "old", attributes: { history: "first" } }),
-      archive({ title: "new", attributes: { history: "second" } }),
+      jsonStateArchive({ title: "old", attributes: { history: "first" } }),
+      jsonStateArchive({ title: "new", attributes: { history: "second" } }),
     ),
   })[0];
   expect(file?.suggested).toEqual(
@@ -362,31 +327,14 @@ it("suggests changes in a JSON archive entry shaped like an XML date", () => {
       attributes: {},
       children,
     });
-    const bytes = new TextEncoder().encode(
-      JSON.stringify(
-        element("root", [
-          element("mdate", [
-            element("year", [year]),
-            element("month", ["11"]),
-            element("day", ["7"]),
-          ]),
+    return jsonStateArchive(
+      element("root", [
+        element("mdate", [
+          element("year", [year]),
+          element("month", ["11"]),
+          element("day", ["7"]),
         ]),
-      ),
-    );
-    return zipView(
-      [
-        zipEntry(
-          {
-            name: "state.json",
-            size: bytes.length,
-            compressedSize: bytes.length,
-            method: 8,
-            encrypted: false,
-          },
-          bytes,
-        ),
-      ],
-      1,
+      ]),
     );
   };
   const file = draftOf({
@@ -423,8 +371,7 @@ describe("draftTaskFiles values' text and references", () => {
     ]);
   });
 
-  it("resolves a key the records of many archive entries share in time that grows with the records, not with their square", () => {
-    // Copying the key's list of elements for each record took four seconds for 60,000 here.
+  it("resolves a key the records of many archive entries share with work that grows with the records, not with their square", () => {
     const entry = (name: string, text: string) => {
       const bytes = new TextEncoder().encode(text);
       return zipEntry(
@@ -459,34 +406,54 @@ describe("draftTaskFiles values' text and references", () => {
     const pointer =
       "/entries/[name=book.xml]/view/root/children/[name=ope]/attributes/category";
 
-    const started = performance.now();
-    const { values } = draftValues(
-      {
-        added: [],
-        changed: [pointer],
-        removed: [],
-        added_count: 0,
-        changed_count: 1,
-        removed_count: 0,
+    const allowed = 64 * records.length * 300;
+    let scanned = 0;
+    const array = Array.prototype;
+    const { includes } = array;
+    Object.defineProperty(array, "includes", {
+      configurable: true,
+      writable: true,
+      value(this: unknown[], ...args: [unknown, number?]) {
+        scanned += this.length;
+        if (scanned > allowed) throw new Error("records matched pairwise");
+        return includes.apply(this, args);
       },
-      {
-        ends,
-        listed: () => true,
-        noise: () => undefined,
-        format: () => "xml",
-        referenceRoots: (view) => (view === null ? [] : [view]),
-      },
-    );
-    const elapsed = performance.now() - started;
+    });
+    let drafted: ReturnType<typeof draftValues>;
+    try {
+      drafted = draftValues(
+        {
+          added: [],
+          changed: [pointer],
+          removed: [],
+          added_count: 0,
+          changed_count: 1,
+          removed_count: 0,
+        },
+        {
+          ends,
+          listed: () => true,
+          noise: () => undefined,
+          format: () => "xml",
+          referenceRoots: (view) => (view === null ? [] : [view]),
+        },
+      );
+    } finally {
+      Object.defineProperty(array, "includes", {
+        configurable: true,
+        writable: true,
+        value: includes,
+      });
+    }
 
-    expect(values[0]?.refers_to).toEqual([
+    expect(scanned).toBeLessThanOrEqual(allowed);
+    expect(drafted.values[0]?.refers_to).toEqual([
       {
         attribute: "category",
         value: "1",
         element: '<cat key="1" name="Rent"/>',
       },
     ]);
-    expect(elapsed).toBeLessThan(1000);
   });
 });
 
@@ -595,7 +562,6 @@ describe("draftTaskFiles values of a file created or deleted", () => {
         ],
       ],
     });
-    // The checks stay those of the file's presence.
     expect(
       files.map(({ suggested }) => suggested.map(({ kind }) => kind)),
     ).toEqual([
@@ -635,7 +601,6 @@ describe("draftTaskFiles for a transaction added to a book, as GnuCash saves one
     `<gnc:account version="2.0.0"><act:name>${name}</act:name><act:id type="guid">${id}</act:id></gnc:account>`;
   const split = (id: string, value: string, to: string) =>
     `<trn:split><split:id type="guid">${id}</split:id><split:reconciled-state>n</split:reconciled-state><split:value>${value}</split:value><split:account type="guid">${to}</split:account></trn:split>`;
-  /** A transaction: its id, currency, dates, description, a slot the app keeps and its splits. */
   const transaction = (
     [id, description, posted, entered]: readonly string[],
     splits: string,
@@ -657,7 +622,6 @@ describe("draftTaskFiles for a transaction added to a book, as GnuCash saves one
       split(ids[1] ?? "", "6348/100", GROCERIES) +
         split(ids[2] ?? "", "-6348/100", CHECKING),
     );
-  /** A book: options GnuCash fills on reopening, from control bytes to an id, its accounts and transactions. */
   const gnucash = (option: string, added: string, slots = "") =>
     `<gnc-v2 xmlns:gnc="g" xmlns:act="a" xmlns:trn="t" xmlns:split="s" xmlns:ts="ts" xmlns:cmdty="c" xmlns:slot="sl" xmlns:book="b"><gnc:book version="2.0.0"><book:slots><slot><slot:key>Default Customer TaxTable</slot:key><slot:value type="guid">${option}</slot:value></slot>${slots}</book:slots>${account("Groceries", GROCERIES)}${account("Checking Account", CHECKING)}${CORNER}${added}</gnc:book></gnc-v2>`;
   const SEED = gnucash("??\u007f", "");
@@ -696,7 +660,6 @@ describe("draftTaskFiles for a transaction added to a book, as GnuCash saves one
       ],
       ["member_count", "/root/children/[name=gnc:book]/children"],
     ]);
-    // Another save of the same entry: new ids, another time entered.
     const later = gnucash(
       "11471669fefd47b7b6eb2131be4e6d01",
       greenleaf(
@@ -754,7 +717,6 @@ describe("draftTaskFiles for a transaction added to a book, as GnuCash saves one
   });
 });
 
-/** A split of a transaction: its id, which KMyMoney numbers anew in every transaction, amount, account and payee. */
 const split = (id: string, value: string, account: string, payee: string) =>
   `<SPLIT value="${value}" shares="${value}" memo="" account="${account}" price="1/1" id="${id}" payee="${payee}" reconcileflag="0"/>`;
 const transaction = (id: string, date: string, splits: string) =>
@@ -777,7 +739,6 @@ const PAYMENT = transaction(
   split("S0001", "-1749/20", "A000001", "P000003") +
     split("S0002", "1749/20", "A000011", "P000003"),
 );
-/** A book: a file version whose id is a small number, payees, accounts the institution and parent list by id, and transactions. */
 const kmy = (count: string, added: string) =>
   `<KMYMONEY-FILE><FILEINFO><FIXVERSION id="3"/></FILEINFO><INSTITUTION id="I000001" name="Maple Grove Credit Union"><ACCOUNTIDS><ACCOUNTID id="A000001"/></ACCOUNTIDS></INSTITUTION><PAYEES><PAYEE id="P000002" name="Northside Water Co."/><PAYEE id="P000003" name="Riverside Electric"/></PAYEES><ACCOUNTS><ACCOUNT id="AStd::Expense" name="Expense"><SUBACCOUNTS><SUBACCOUNT id="A000011"/></SUBACCOUNTS></ACCOUNT><ACCOUNT id="A000001" name="Household Checking"/><ACCOUNT id="A000011" name="Utilities"/></ACCOUNTS><TRANSACTIONS count="${count}">${WATER}${ELECTRIC}${added}</TRANSACTIONS></KMYMONEY-FILE>`;
 const SEED = kmy("2", "");
@@ -830,7 +791,6 @@ describe("draftTaskFiles for a transaction added to a book, as KMyMoney saves on
       pointer: `${SPLITS}/[name=SPLIT][@account=${account}]/attributes/${key}`,
       value,
     });
-    // `shares` repeats `value` in every split, and `memo`, `price` and `reconcileflag` are alike in all.
     expect(file.suggested.slice(0, 4)).toEqual([
       field("A000001", "value", "-1749/20"),
       field("A000001", "payee", "P000003"),
@@ -850,7 +810,6 @@ describe("draftTaskFiles for a transaction added to a book, as KMyMoney saves on
       true,
       true,
     ]);
-    // A wrong amount fails.
     const wrong = END.replace('value="1749/20"', 'value="1700/20"');
     expect(passing("Documents/doc.xml", xml(wrong), checks)).toEqual([
       true,
@@ -881,7 +840,6 @@ describe("draftTaskFiles for references in KMyMoney transactions", () => {
       ["payee", "P000003", '<PAYEE id="P000003" name="Riverside Electric"/>'],
       ["account", "A000011", '<ACCOUNT id="A000011" name="Utilities"/>'],
     ]);
-    // count="3" equals FIXVERSION's id, but `count` names no element.
     const count = file.values.find(({ pointer }) =>
       pointer.endsWith("/attributes/count"),
     );
@@ -915,7 +873,6 @@ describe("draftTaskFiles for references in KMyMoney transactions", () => {
     expect(
       passing("Documents/doc.xml", xml(moved), file.suggested),
     ).not.toContain(false);
-    // Opening the account alone leaves the water bill where it was.
     expect(
       passing("Documents/doc.xml", xml(opened(SEED)), file.suggested),
     ).toContain(false);
@@ -938,7 +895,6 @@ describe("draftTaskFiles values' other pointers", () => {
         "/root/children/[name=text][@inkscape:label=Headline]/children/[name=tspan]/children/0",
       ],
     });
-    // Each reads the same value at the end.
     expect(
       resolvePointer(
         xml(poster("Jazz Festival")),

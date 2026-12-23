@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/client";
-import { mkdir, mkdtemp, readFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,13 +9,16 @@ import { createVerifierCommands } from "./lib/verify-commands.mjs";
 import { createVerifierMcpOwner } from "./lib/verifier-mcp-owner.mjs";
 import { withVerifierCleanup } from "./lib/verifier-cleanup.mjs";
 import { completeVerifierRun, createVerifierRun } from "./lib/verifier-run.mjs";
+import { VerifierFixture } from "./lib/verifier-fixture.mjs";
+import { completeEvidenceClient } from "./lib/complete-evidence.mjs";
 
-/** Verify default-path CLI registration, client parsing and owned MCP discovery. */
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const command = process.env.REA_VERIFY_CLINE_COMMAND ?? "cline";
 const reaEntry = join(repo, "scripts/rea.mjs");
 const run = createVerifierRun();
-const lab = await mkdtemp(join(tmpdir(), "rea-cline-client-"));
+const { path: lab } = await VerifierFixture.keepArtifacts({
+  prefix: "rea-cline-client-",
+});
 const home = join(lab, "home");
 await mkdir(home, { recursive: true });
 const dataDirectory = join(home, ".cline", "data");
@@ -37,7 +39,6 @@ const environment = {
   GHIDRA_INSTALL_DIR: join(lab, "missing-ghidra"),
   JAVA_HOME: join(lab, "missing-java"),
 };
-// Exercise Cline's default path without letting inherited selectors escape HOME.
 for (const name of locationOverrides) delete environment[name];
 
 const commands = await createVerifierCommands();
@@ -105,8 +106,9 @@ const report = await withVerifierCleanup(async () => {
     expectedCommand: null,
     sweepTokenOwnedProcesses: true,
   });
-  const client = new Client({ name: "rea-cline-verifier", version: "1" });
-  // The SDK keeps stdin open through delayed initialization and tool discovery.
+  const client = completeEvidenceClient(
+    new Client({ name: "rea-cline-verifier", version: "1" }),
+  );
   const connection = await mcp.open(client, transport);
   assert.equal(
     client.getServerVersion()?.name,
@@ -140,7 +142,6 @@ const report = await withVerifierCleanup(async () => {
   };
 }, [() => commands.close()]);
 
-// Publish lineage only after every command and the MCP owner have finished cleanup.
 console.log(
   JSON.stringify(
     {

@@ -1,11 +1,14 @@
+import { isAborted } from "../domain/analysisErrorCore.js";
 import { stat } from "node:fs/promises";
 
-import { AnalysisCleanupLease } from "../artifacts/AnalysisCleanupLease.js";
+import type { LibraryFileProbe } from "../domain/desktop/libraryPackages.js";
+
 import {
+  AnalysisCleanupLease,
   ArtifactFileCancelled,
   ArtifactFileCleanupFailure,
   artifactOperationCause,
-} from "../artifacts/ArtifactFileOperation.js";
+} from "../resources/index.js";
 import {
   RegularFileCleanupFailure,
   RegularFileCancelled,
@@ -24,7 +27,6 @@ import {
 
 const DENIED_CODES = new Set(["EACCES", "EPERM"]);
 
-/** A read the inventory reports as unreadable rather than failing on. */
 export const isRefusedRead = (cause: unknown): boolean =>
   cause instanceof RegularFileCapacityError ||
   cause instanceof RegularFileChangedError ||
@@ -32,7 +34,6 @@ export const isRefusedRead = (cause: unknown): boolean =>
   isSelectedRegularFileError(cause) ||
   DENIED_CODES.has((cause as NodeJS.ErrnoException).code ?? "");
 
-/** Preserve physical failures and normalize only cancellation recorded by the file owner. */
 export const hostReadFailure = (
   cause: unknown,
   cancellationFailure?: (reason: unknown) => Error,
@@ -50,7 +51,6 @@ export const hostReadFailure = (
   return artifactOperationCause(cause);
 };
 
-/** A small host file's bytes, following links; `missing` when the path names nothing. */
 export const readHostFile = async (
   path: string,
   maximumBytes: number,
@@ -71,9 +71,7 @@ export const readHostFile = async (
     if (failure !== cause) throw failure;
     if (preserveCapacity && cause instanceof RegularFileCapacityError)
       throw cause;
-    // This caller requires the physical failure rather than an optional omission after abort.
-    if (cancellationFailure !== undefined && signal?.aborted === true)
-      throw cause;
+    if (cancellationFailure !== undefined && isAborted(signal)) throw cause;
     if (!isRefusedRead(cause)) throw cause;
     return (cause as NodeJS.ErrnoException).code === "ENOENT"
       ? "missing"
@@ -81,6 +79,22 @@ export const readHostFile = async (
   }
 };
 
-/** Whether a host path names a regular file, following links. */
-export const isHostFile = async (path: string): Promise<boolean> =>
-  (await stat(path).catch(() => undefined))?.isFile() === true;
+const UNREACHABLE_CODES = new Set(["EACCES"]);
+
+export const probeHostFile = async (
+  path: string,
+): Promise<LibraryFileProbe> => {
+  try {
+    return { kind: "file", isFile: (await stat(path)).isFile() };
+  } catch (cause: unknown) {
+    const code = (cause as NodeJS.ErrnoException).code ?? "";
+    return code === "ENOENT" || code === "ENOTDIR"
+      ? { kind: "file", isFile: false }
+      : { kind: "unknown", unreachable: UNREACHABLE_CODES.has(code) };
+  }
+};
+
+export const hostFileKind = async (path: string): Promise<boolean | null> => {
+  const probe = await probeHostFile(path);
+  return probe.kind === "file" ? probe.isFile : null;
+};

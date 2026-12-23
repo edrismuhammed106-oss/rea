@@ -4,34 +4,33 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { DoctorHost } from "../application/Doctor.js";
-import type { ArtifactResourceScope } from "../artifacts/ArtifactResourceScope.js";
-import { AnalysisCleanupLease } from "../artifacts/AnalysisCleanupLease.js";
+import {
+  type ArtifactResourceScope,
+  AnalysisCleanupLease,
+} from "../resources/index.js";
 import { AnalysisError } from "../domain/analysisErrorBase.js";
-import { analysisErrorWithCleanupFailure } from "../domain/analysisErrorCleanup.js";
+import { analysisErrorWithCleanupDependencies } from "../domain/analysisErrorCleanup.js";
 import { ProviderCleanupError } from "../domain/providerCleanupError.js";
-import { assertSetupActive } from "../application/SetupCancellation.js";
+import { assertSetupActive } from "../domain/setupCancellation.js";
 import { absoluteCallerPath } from "../filesystem/callerPath.js";
 import type {
+  DesktopBuildRegistrationReader,
   DesktopBuildSetupFacts,
   DesktopBuildSetupHost,
-} from "../application/SetupDesktopBuild.js";
+} from "../ports/DesktopBuildHost.js";
 import { DESKTOP_EXPORT_FRAMEWORK_VERSION } from "../domain/desktop/appExport.js";
 import {
-  execFileOutput,
-  execFileOutputFailure,
-} from "../process/ExecFileOutput.js";
-import {
   agentEnvReportedVersion,
-  BUILD_COMPUTER_SETTINGS,
   buildComputerArchiveDirectory,
   defaultBuildComputerArchive,
   programOnPath,
 } from "./BuildComputerEnvironment.js";
+import { BUILD_COMPUTER_SETTINGS } from "../domain/desktop/buildComputerSettings.js";
 import {
   desktopBuildOwnedCommandReason,
   runDesktopBuildOwnedCommand,
 } from "./DesktopBuildOwnedCommand.js";
+import { errorMessage } from "../kernel/errorMessage.js";
 
 const PACK_SCRIPT = fileURLToPath(
   new URL("../../scripts/pack-build-computer-runtime.mjs", import.meta.url),
@@ -44,15 +43,11 @@ const PACK = { timeout: 30 * 60_000, maxBuffer: 16 * 1024 * 1024 } as const;
 const INSTALL = { timeout: 10 * 60_000, maxBuffer: 4 * 1024 * 1024 } as const;
 const ARCHIVE = "REA_BUILD_COMPUTER_REA_ARCHIVE";
 
-/** What setup's fact readers share: the caller's environment and registration reader. */
 interface SetupContext {
   readonly environment: Readonly<NodeJS.ProcessEnv>;
   readonly platform: NodeJS.Platform;
-  readonly registrations: DoctorHost["clientRegistrations"];
-  probe(
-    command: string,
-    arguments_: readonly string[],
-  ): Promise<{ readonly stdout: string }>;
+  readonly registrations: DesktopBuildRegistrationReader | undefined;
+  probe(command: string, arguments_: readonly string[]): Promise<string>;
 }
 
 const exists = (path: string): Promise<boolean> =>
@@ -61,30 +56,12 @@ const exists = (path: string): Promise<boolean> =>
     () => false,
   );
 
-const failureReason = (cause: unknown): string => {
-  const stderr = execFileOutputFailure(cause)?.stderr.trim() ?? "";
-  const message = cause instanceof Error ? cause.message : String(cause);
-  return stderr === "" ? message : `${message}: ${stderr.slice(-2000)}`;
-};
-
-/** Setup's desktop build effects on this host. */
 export const systemDesktopBuildSetupHost = (
   environment: Readonly<NodeJS.ProcessEnv>,
   platform: NodeJS.Platform,
-  registrations: DoctorHost["clientRegistrations"],
+  registrations: DesktopBuildRegistrationReader | undefined,
   resources: ArtifactResourceScope,
 ): DesktopBuildSetupHost => {
-  const run = (
-    command: string,
-    arguments_: readonly string[],
-    limits: typeof PROBE,
-    env = environment,
-  ) =>
-    execFileOutput(command, arguments_, {
-      ...limits,
-      env,
-      stopSignal: "SIGTERM",
-    });
   return {
     facts: (clientIds) =>
       readSetupFacts(
@@ -92,7 +69,17 @@ export const systemDesktopBuildSetupHost = (
           environment,
           platform,
           registrations,
-          probe: (command, arguments_) => run(command, arguments_, PROBE),
+          probe: (command, arguments_) =>
+            resources.track(() =>
+              runDesktopBuildOwnedCommand({
+                command,
+                arguments: arguments_,
+                environment,
+                resources,
+                timeoutMs: PROBE.timeout,
+                maxOutputBytes: PROBE.maxBuffer,
+              }),
+            ),
         },
         clientIds,
       ),
@@ -106,7 +93,7 @@ export const systemDesktopBuildSetupHost = (
           const workspace = await mkdtemp(join(tmpdir(), "rea-desktop-pack-"));
           await runDesktopBuildOwnedCommand({
             command: process.execPath,
-            arguments: [PACK_SCRIPT, partial],
+            arguments: [PACK_SCRIPT, partial, "--owned-partial"],
             timeoutMs: PACK.timeout,
             maxOutputBytes: PACK.maxBuffer,
             resources,
@@ -154,18 +141,18 @@ export const systemDesktopBuildSetupHost = (
                 const cleanupFailure = new ProviderCleanupError(
                   "rea-desktop",
                   [partial],
-                  { reason: failureReason(cleanup) },
+                  { reason: errorMessage(cleanup) },
                   { operation: "setup", cause: cleanup },
                 );
                 cleanupFailure.bindCleanupResourceOwner(lease);
                 lease.bindCleanupError(cleanupFailure);
-                throw analysisErrorWithCleanupFailure(
+                throw analysisErrorWithCleanupDependencies(
                   cause,
                   cleanupFailure,
                   "setup",
-                ).bindCleanupDependencies([cause, cleanupFailure]);
+                );
               }
-              return `${desktopBuildOwnedCommandReason(cause)}; partial archive cleanup failed: ${failureReason(cleanup)}`;
+              return `${desktopBuildOwnedCommandReason(cause)}; partial archive cleanup failed: ${errorMessage(cleanup)}`;
             }
           }
           if (cause instanceof AnalysisError) throw cause;
@@ -216,7 +203,7 @@ const readSetupFacts = async (
     uv === undefined
       ? undefined
       : await probe(uv, ["tool", "dir", "--bin"]).then(
-          ({ stdout }) => stdout.trim(),
+          (stdout) => stdout.trim(),
           () => undefined,
         );
   return {
@@ -231,12 +218,12 @@ const readSetupFacts = async (
       ? {}
       : {
           packBlocker:
-            "Packing REA's build-computer runtime needs a REA checkout: run rea setup --desktop-build from one (see docs/installation.md#run-rea-from-a-checkout), or pack an archive yourself and set REA_BUILD_COMPUTER_REA_ARCHIVE.",
+            "Packing REA's build-computer runtime needs a REA checkout: run rea setup --desktop-build from one (see docs/getting-started/installation.md#run-rea-from-a-checkout), or pack an archive yourself and set REA_BUILD_COMPUTER_REA_ARCHIVE.",
         }),
     ...(agentEnv === undefined
       ? {}
       : await probe(agentEnv, ["--version"]).then(
-          ({ stdout }) => ({
+          (stdout) => ({
             agentEnvVersion: agentEnvReportedVersion(stdout),
           }),
           () => ({}),
@@ -248,7 +235,6 @@ const readSetupFacts = async (
   };
 };
 
-/** Each build setting as an absolute path: the caller's selection, else its default. */
 const absoluteSettings = async (
   environment: Readonly<NodeJS.ProcessEnv>,
   archive: string,
@@ -276,11 +262,6 @@ const absoluteSettings = async (
   return settings;
 };
 
-/**
- * Per client, the build settings its registration records with a value of its
- * own: an archive REA packed for another version is setup's, not the user's,
- * whether or not it is still on disk.
- */
 const recordedSettings = async (
   { environment, platform, registrations }: SetupContext,
   clientIds: readonly string[],
@@ -293,7 +274,6 @@ const recordedSettings = async (
     value !== settings[ARCHIVE] &&
     dirname(resolve(value)) === directory &&
     /^rea-.+\.tar\.xz$/u.test(basename(value));
-  // Every name is compared, so a runner not installed yet still reads as unrecorded.
   const compared = {
     ...Object.fromEntries(BUILD_COMPUTER_SETTINGS.map((name) => [name, ""])),
     ...settings,

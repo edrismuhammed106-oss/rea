@@ -1,4 +1,8 @@
+import { ProcessEventWaiters } from "./ProcessEventWaiters.js";
 import { err, ok, type Result } from "../domain/result.js";
+import { AnalysisCleanupRelease } from "../domain/analysisCleanupRelease.js";
+import type { AnalysisCleanupReleaseClaim } from "../domain/analysisErrorBase.js";
+import { HOST_PLATFORM } from "../platform/HostPlatform.js";
 import { DarwinProcessOwnershipInspectionError } from "./DarwinProcessRunTokenReader.js";
 import {
   processInspectionCleanupFailures,
@@ -6,6 +10,7 @@ import {
 } from "./ProcessInspectionCleanup.js";
 import { assertProcessOwnershipInspectionActive } from "./ProcessInspectionCancellation.js";
 import { ProcessAdmissionError } from "./ProcessAdmissionError.js";
+import { nameSpawnedExecutable } from "./launchFailure.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import type { EventEmitter } from "node:events";
 import type { Readable, Writable } from "node:stream";
@@ -13,8 +18,10 @@ import type { Readable, Writable } from "node:stream";
 import { WindowsOwnedProcess } from "../windows/WindowsOwnedProcess.js";
 
 import {
+  materializeProcessOutputToken,
   ProcessOutputTokenScanner,
   type ProviderProcessOutputToken,
+  type RawProcessOutputToken,
 } from "./ProcessOutputTokenScanner.js";
 
 import type {
@@ -29,48 +36,48 @@ import {
 } from "./ProcessOwnershipObservation.js";
 import { ProcessOwnershipEvidenceOwner } from "./ProcessOwnershipEvidence.js";
 import { mergeEnvironmentOverrides } from "./snapshotEnvironment.js";
+import {
+  RUNTIME_EXHAUSTION_TOKENS,
+  runtimeExhaustion,
+  type ManagedRuntime,
+  type RuntimeExhaustion,
+} from "./RuntimeExhaustion.js";
+import { isStrictUtf8 } from "../domain/strictUtf8.js";
+import { errorMessage } from "../kernel/errorMessage.js";
 
 const DEFAULT_TERMINATION_GRACE_MS = 250;
 const DEFAULT_KILL_GRACE_MS = 1_000;
 const OUTPUT_CLOSE_GRACE_MS = 1_000;
 const MAX_LATE_OUTPUT_BYTES = 64 * 1024;
 
-/** Spawn coordinates shared by owned, long-lived provider processes. */
 export interface OwnedProviderProcessSpawnOptions {
   readonly command: string;
   readonly arguments: readonly string[];
   readonly runId: string;
-  /** Null disables argv-prefix matching for interpreter-driven launch scripts. */
   readonly expectedCommand?: string | null;
-  /** Preserve a pre-quoted Windows command-interpreter invocation exactly. */
   readonly windowsVerbatimArguments?: boolean;
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
-  /** Host platform used to choose detached process-group behavior. */
   readonly platform?: NodeJS.Platform;
-  /** Host environment used as the base for the child environment. */
   readonly hostEnvironment?: NodeJS.ProcessEnv;
-  /** Opt into a writable protocol stream; other providers retain ignored stdin. */
   readonly stdin?: "pipe";
-  /**
-   * Commit limit in bytes for the whole owned process tree, enforced by its
-   * Windows Job Object. Other launchers cannot enforce it and refuse it.
-   */
   readonly memoryLimitBytes?: number;
-  /** Sweep exact run-token descendants during POSIX cleanup. */
   readonly sweepTokenOwnedProcesses?: boolean;
-  /** Cancels native ownership preparation before provider process creation. */
   readonly signal?: AbortSignal;
 }
 
-/** Spawned process paired with the identity proof required for group cleanup. */
 export interface SpawnedOwnedProviderProcess {
   readonly process: ProviderProcessHandle;
   readonly ownership: OwnedProcessGroup;
   readonly cleanup?: () => Promise<ProcessCleanupResult>;
+  readonly requestStop?: (signal: NodeJS.Signals) => boolean;
 }
 
-/** Process events and streams required by provider lifecycle supervision. */
+export interface ProcessTerminationPolicy {
+  readonly signal: NodeJS.Signals;
+  readonly graceMs: number;
+}
+
 export interface ProviderProcessHandle extends Pick<
   EventEmitter,
   "on" | "once" | "off"
@@ -81,16 +88,13 @@ export interface ProviderProcessHandle extends Pick<
   readonly stderr: Readable | null;
   readonly exitCode: number | null;
   readonly signalCode: NodeJS.Signals | null;
-  /** True once an enforced process memory limit reported an allocation failure. */
   readonly memoryLimitReached?: boolean;
-  /** True if a Windows backpressured stream was destroyed before output drained. */
   readonly outputIncomplete?: boolean;
   kill(signal?: NodeJS.Signals | number): boolean;
   unref?(): void;
   ref?(): void;
 }
 
-/** Process handle returned by a provider-specific launcher. */
 export type ProviderProcessLaunch =
   | {
       readonly process: ProviderProcessHandle;
@@ -103,65 +107,44 @@ export type ProviderProcessLaunch =
       readonly ownsProcessLifetime: true;
       readonly ownership?: OwnedProcessGroup;
       readonly cleanup?: () => Promise<ProcessCleanupResult>;
+      readonly requestStop?: (signal: NodeJS.Signals) => boolean;
     };
 
-/**
- * Process exit recorded by the supervisor.
- * Independent of retained stream diagnostics.
- */
 export interface ProviderProcessExitObservation {
   readonly code: number | null;
   readonly signal: NodeJS.Signals | null;
 }
 
-/** Detached diagnostics captured for one supervised provider process. */
 export interface ProviderProcessSnapshot {
-  /** True when retained diagnostics omit bytes due to the budget or provider output loss. */
   readonly diagnosticTruncated?: boolean;
   readonly stdout: {
     readonly text: string;
-    /** True when retained bytes cannot be represented exactly as UTF-8 text. */
     readonly invalidUtf8?: true;
-    /** Bytes retained in text, limited by maxDiagnosticBytes when configured. */
     readonly bytes: number;
-    /** All bytes drained from this stream since construction or resetOutput. */
     readonly observedBytes: number;
   };
   readonly stderr: {
     readonly text: string;
-    /** True when retained bytes cannot be represented exactly as UTF-8 text. */
     readonly invalidUtf8?: true;
-    /** Bytes retained in text, limited by maxDiagnosticBytes when configured. */
     readonly bytes: number;
     readonly observedBytes: number;
   };
   readonly exitCode: number | null | undefined;
   readonly signal: NodeJS.Signals | null | undefined;
-  /** Present only when the process tree reached its enforced memory limit. */
   readonly memoryLimitReached?: true;
-  /**
-   * Present once this supervisor began stopping the process, before any signal
-   * it sends. An exit signal observed without it did not come from the owner.
-   */
   readonly stopRequested?: true;
-  /** Present when a provider stream was destroyed before all bytes were observed. */
   readonly outputIncomplete?: true;
+  readonly runtimeExhaustion?: RuntimeExhaustion;
 }
 
 declare const processOutputCheckpointBrand: unique symbol;
-/** Opaque cursor into one supervisor's raw, byte-counted output history. */
 export interface ProviderProcessOutputCheckpoint {
   readonly [processOutputCheckpointBrand]: true;
 }
 
-/** Output produced after a checkpoint; incomplete when bytes were not retained or drained. */
 export interface ProviderProcessOutputSince {
   readonly snapshot: ProviderProcessSnapshot;
   readonly complete: boolean;
-  /**
-   * Latest configured output marker per stream produced after the checkpoint,
-   * observed from every drained byte regardless of the retention budget.
-   */
   readonly markers?: readonly (ProviderProcessOutputToken & {
     readonly stream: "stdout" | "stderr";
   })[];
@@ -177,7 +160,6 @@ const outputCheckpoints = new WeakMap<
   }
 >();
 
-/** Resource-safe events emitted without imposing provider protocol semantics. */
 export type ProviderProcessDiagnostic =
   | {
       readonly type: "output";
@@ -202,38 +184,35 @@ export type ProviderProcessDiagnostic =
       readonly cause?: Error;
     };
 
-/** Aggregate byte budget, or independent retained stdout and stderr byte budgets. */
 export type ProcessDiagnosticBudget =
   | number
   | { readonly stdout: number; readonly stderr: number };
 
-/** Options for process lifecycle diagnostics. */
 export interface ProviderProcessSupervisorOptions {
-  /** Retain stdout for diagnostics; disable when it carries a parsed protocol. Defaults to true. */
   readonly captureStdout?: boolean;
-  /** Retained output budget; overflow is drained and reported, not retained. */
   readonly maxDiagnosticBytes?: ProcessDiagnosticBudget;
-  /**
-   * Which bytes the budget keeps: the first ones (the default), or each
-   * stream's latest, where a failing command's last words are.
-   */
   readonly diagnosticRetention?: "head" | "tail";
-  /**
-   * Single-line token ending at a non-ASCII-word byte or EOF, located before retention
-   * applies, so its latest occurrence survives an exhausted budget.
-   */
-  readonly outputToken?: string;
   readonly onDiagnostic?: (event: ProviderProcessDiagnostic) => void;
+  readonly onMemoryLimit?: () => void;
 }
 
-/** Optional result of provider-specific cleanup performed before stop. */
+export type ProviderProcessOutputTokenOptions =
+  | {
+      readonly outputToken?: string;
+      readonly runtime?: never;
+    }
+  | {
+      readonly runtime: ManagedRuntime;
+      readonly outputToken?: never;
+    };
+
 export interface ProviderProcessStopOptions {
   readonly cleanupResult?: ProcessCleanupResult;
   readonly terminationGraceMs?: number;
   readonly killGraceMs?: number;
+  readonly termination?: ProcessTerminationPolicy;
 }
 
-/** Non-JSON snapshot of the exact inspection facts retained by a stop attempt. */
 export interface ProviderProcessInspectionCleanup {
   readonly causes: readonly unknown[];
   readonly failures: readonly {
@@ -242,7 +221,6 @@ export interface ProviderProcessInspectionCleanup {
   }[];
 }
 
-/** Exact disposition of one owned process stop attempt. */
 export type ProviderProcessStopResult =
   | {
       readonly status:
@@ -256,7 +234,6 @@ export type ProviderProcessStopResult =
       readonly status: "incomplete";
       readonly reason: string;
       readonly cleanupResult?: ProcessCleanupFailure;
-      /** Current retained capabilities and their exact originating inspection facts; never JSON diagnostics. */
       readonly inspectionCleanup?: ProviderProcessInspectionCleanup;
     };
 
@@ -268,19 +245,13 @@ const incompleteCleanup = (
   cleanupResult: failure,
 });
 
-/**
- * Spawn a provider in an owned Windows job or dedicated POSIX process group.
- *
- * The caller remains responsible for persisting any ownership manifest and for
- * selecting provider-specific command arguments or environment values.
- */
 export const spawnOwnedProviderProcess = async (
   options: OwnedProviderProcessSpawnOptions,
 ): Promise<SpawnedOwnedProviderProcess> => {
   assertProcessOwnershipInspectionActive(options.signal);
   await prepareProcessOwnershipInspection(options.signal);
   assertProcessOwnershipInspectionActive(options.signal);
-  const platform = options.platform ?? process.platform;
+  const platform = options.platform ?? HOST_PLATFORM.platform;
   const sweepTokenOwnedProcesses =
     options.sweepTokenOwnedProcesses === true && platform !== "win32";
   let captureBaseline: ProcessOwnershipBaseline | undefined;
@@ -297,14 +268,12 @@ export const spawnOwnedProviderProcess = async (
     options.env ?? {},
     platform,
   );
-  // Ownership is the final layer, including when a caller used another casing.
-  // Resolve undefined overrides before the launchers omit unset variables.
   const environment = mergeEnvironmentOverrides(
     selectedEnvironment,
     { REA_PROCESS_RUN_ID: options.runId },
     platform,
   );
-  if (platform === "win32" && process.platform === "win32") {
+  if (platform === "win32" && HOST_PLATFORM.platform === "win32") {
     const child = new WindowsOwnedProcess(
       options.command,
       options.arguments,
@@ -331,15 +300,20 @@ export const spawnOwnedProviderProcess = async (
   }
   if (options.memoryLimitBytes !== undefined)
     throw new ProcessAdmissionError("memory_limit_unsupported");
-  const child = spawn(options.command, [...options.arguments], {
-    shell: false,
-    windowsHide: true,
-    stdio: [options.stdin ?? "ignore", "pipe", "pipe"],
-    detached: platform !== "win32",
-    windowsVerbatimArguments: options.windowsVerbatimArguments ?? false,
-    env: environment,
-    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-  });
+  let child: ChildProcess;
+  try {
+    child = spawn(options.command, [...options.arguments], {
+      shell: false,
+      windowsHide: true,
+      stdio: [options.stdin ?? "ignore", "pipe", "pipe"],
+      detached: platform !== "win32",
+      windowsVerbatimArguments: options.windowsVerbatimArguments ?? false,
+      env: environment,
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+    });
+  } catch (cause: unknown) {
+    throw nameSpawnedExecutable(cause, options.command);
+  }
   await waitForSpawn(child);
   const pid = child.pid;
   if (pid === undefined)
@@ -360,22 +334,34 @@ export const spawnOwnedProviderProcess = async (
       ? {}
       : { expectedCommand: options.expectedCommand ?? options.command }),
   };
-  return { process: child, ownership };
+  return {
+    process: child,
+    ownership,
+    requestStop: (signal) => signalUnreapedGroup(child, pid, signal),
+  };
 };
 
-/**
- * Supervises only generic process resources; wire protocol remains adapter-owned.
- *
- * Output retention is complete per stream; adapters own resource budgets. Stop
- * first honors token-verified group cleanup when supplied, otherwise it uses a
- * bounded TERM-to-KILL escalation for a directly owned child.
- */
+const signalUnreapedGroup = (
+  child: ChildProcess,
+  processGroupId: number,
+  signal: NodeJS.Signals,
+): boolean => {
+  if (child.exitCode !== null || child.signalCode !== null) return false;
+  try {
+    process.kill(-processGroupId, signal);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 export class ProviderProcessSupervisor {
-  readonly #options: ProviderProcessSupervisorOptions;
+  readonly #options: ProviderProcessSupervisorOptions &
+    ProviderProcessOutputTokenOptions;
   readonly #stdout = new ProcessOutputCapture();
   readonly #stderr = new ProcessOutputCapture();
-  readonly #exit = deferred<ProviderProcessExitObservation>();
-  readonly #outputClose = deferred<void>();
+  readonly #exit = new ProcessEventWaiters();
+  readonly #outputClose = new ProcessEventWaiters();
   #outputClosed = false;
   #outputIncomplete = false;
   #stdoutObservedBytes = 0;
@@ -413,12 +399,17 @@ export class ProviderProcessSupervisor {
   ): void => {
     this.#recordExit(code, signal);
     this.#outputClosed = true;
-    if (!this.#disposed)
-      this.#options.onDiagnostic?.({
-        type: "output-close",
-        snapshot: this.snapshot(),
-      });
-    this.#outputClose.resolve(undefined);
+    const onDiagnostic = this.#options.onDiagnostic;
+    if (!this.#disposed && onDiagnostic !== undefined) {
+      const raw = this.#captureSnapshotRaw();
+      onDiagnostic(
+        diagnosticEventWithLazySnapshot({ type: "output-close" }, raw),
+      );
+    }
+    this.#outputClose.notify();
+  };
+  readonly #onMemoryLimit = (): void => {
+    this.#options.onMemoryLimit?.();
   };
   readonly #onError = (cause: Error): void => {
     this.#options.onDiagnostic?.({
@@ -430,6 +421,7 @@ export class ProviderProcessSupervisor {
   #exitObservation: ProviderProcessExitObservation | undefined;
   #stopPromise: Promise<ProviderProcessStopResult> | undefined;
   #stopRequested = false;
+  readonly #release = new AnalysisCleanupRelease();
   #disposed = false;
   #maxAggregateDiagnosticBytes: number | undefined;
   readonly #maxStreamDiagnosticBytes:
@@ -447,7 +439,8 @@ export class ProviderProcessSupervisor {
 
   constructor(
     readonly launch: ProviderProcessLaunch,
-    options: ProviderProcessSupervisorOptions = {},
+    options: ProviderProcessSupervisorOptions &
+      ProviderProcessOutputTokenOptions = {},
   ) {
     this.#options = options;
     const budget = options.maxDiagnosticBytes;
@@ -464,26 +457,22 @@ export class ProviderProcessSupervisor {
     launch.process.once("exit", this.#onExit);
     launch.process.once("close", this.#onClose);
     launch.process.on("error", this.#onError);
+    if (this.#options.onMemoryLimit !== undefined)
+      launch.process.once("memory-limit", this.#onMemoryLimit);
     if (launch.process.exitCode !== null || launch.process.signalCode !== null)
       this.#recordExit(launch.process.exitCode, launch.process.signalCode);
   }
 
-  /**
-   * Recorded process exit without concatenating retained stream diagnostics.
-   * Undefined until exit or close is observed.
-   */
   observedExit(): ProviderProcessExitObservation | undefined {
     const exit = this.#exitObservation;
     if (exit === undefined) return undefined;
     return { code: exit.code, signal: exit.signal };
   }
 
-  /** Whether the process owner acknowledged output closure, separately from exit. */
   observedOutputClose(): boolean {
     return this.#outputClosed;
   }
 
-  /** Latest retained output and exit observation, with explicit configured truncation. */
   snapshot(): ProviderProcessSnapshot {
     const outputIncomplete =
       this.#outputIncomplete || this.launch.process.outputIncomplete === true;
@@ -500,10 +489,29 @@ export class ProviderProcessSupervisor {
         : {}),
       ...(this.#stopRequested ? { stopRequested: true } : {}),
       ...(outputIncomplete ? { outputIncomplete: true } : {}),
+      ...this.#runtimeExhaustionWithin({ stdout: 0, stderr: 0 }),
     };
   }
 
-  /** Mark the current raw-byte position without copying or retaining output. */
+  #captureSnapshotRaw(): RawProviderProcessSnapshot {
+    const outputIncomplete =
+      this.#outputIncomplete || this.launch.process.outputIncomplete === true;
+    return {
+      diagnosticTruncated: this.#diagnosticTruncated || outputIncomplete,
+      stdout: this.#stdout.snapshotRaw(this.#stdoutObservedBytes),
+      stderr: this.#stderr.snapshotRaw(this.#stderrObservedBytes),
+      exitCode: this.#exitObservation?.code,
+      signal: this.#exitObservation?.signal,
+      memoryLimitReached: this.launch.process.memoryLimitReached === true,
+      stopRequested: this.#stopRequested,
+      outputIncomplete,
+      runtimeExhaustion: this.#captureRuntimeExhaustionWithin({
+        stdout: 0,
+        stderr: 0,
+      }),
+    };
+  }
+
   checkpointOutput(): ProviderProcessOutputCheckpoint {
     const checkpoint = Object.freeze({}) as ProviderProcessOutputCheckpoint;
     outputCheckpoints.set(checkpoint, {
@@ -515,7 +523,6 @@ export class ProviderProcessSupervisor {
     return checkpoint;
   }
 
-  /** Snapshot only bytes produced after a valid checkpoint on this supervisor. */
   snapshotOutputSince(
     checkpoint: ProviderProcessOutputCheckpoint,
   ): ProviderProcessOutputSince {
@@ -563,6 +570,7 @@ export class ProviderProcessSupervisor {
           ? { memoryLimitReached: true }
           : {}),
         ...(incomplete ? { outputIncomplete: true } : {}),
+        ...this.#runtimeExhaustionWithin(position),
       },
       complete: !incomplete,
       ...this.#markersWithin(position),
@@ -592,15 +600,49 @@ export class ProviderProcessSupervisor {
     return markers.length === 0 ? {} : { markers };
   }
 
+  #captureRuntimeExhaustionWithin(position: {
+    readonly stdout: number;
+    readonly stderr: number;
+  }): RawRuntimeExhaustion | undefined {
+    const runtime = this.#options.runtime;
+    if (runtime === undefined) return undefined;
+    const stderr = this.#stderrMarker?.snapshotLatestWithin(
+      position.stderr,
+      this.#stderrObservedBytes,
+    );
+    if (stderr !== undefined)
+      return { runtime, stream: "stderr", token: stderr };
+    const stdout = this.#stdoutMarker?.snapshotLatestWithin(
+      position.stdout,
+      this.#stdoutObservedBytes,
+    );
+    return stdout === undefined
+      ? undefined
+      : { runtime, stream: "stdout", token: stdout };
+  }
+
+  #runtimeExhaustionWithin(position: {
+    readonly stdout: number;
+    readonly stderr: number;
+  }): Pick<ProviderProcessSnapshot, "runtimeExhaustion"> {
+    const raw = this.#captureRuntimeExhaustionWithin(position);
+    return raw === undefined
+      ? {}
+      : { runtimeExhaustion: materializeRuntimeExhaustion(raw) };
+  }
+
   #resetMarkers(): void {
-    const marker = this.#options.outputToken;
+    const runtime = this.#options.runtime;
+    const marker =
+      runtime === undefined
+        ? this.#options.outputToken
+        : RUNTIME_EXHAUSTION_TOKENS[runtime];
     this.#stdoutMarker =
       marker === undefined ? undefined : new ProcessOutputTokenScanner(marker);
     this.#stderrMarker =
       marker === undefined ? undefined : new ProcessOutputTokenScanner(marker);
   }
 
-  /** Begin a new observation on a retained process without retaining earlier output. */
   resetOutput(): void {
     this.#outputEpoch += 1;
     this.#stdout.reset();
@@ -611,31 +653,17 @@ export class ProviderProcessSupervisor {
     this.#resetMarkers();
   }
 
-  /** Wait for process exit up to a caller-owned bounded interval. */
   async waitForExit(timeoutMs: number): Promise<boolean> {
-    return waitForProcessEvent(
-      this.#exitObservation !== undefined,
-      this.#exit.promise,
-      timeoutMs,
-    );
+    return this.#exit.wait(this.#exitObservation !== undefined, timeoutMs);
   }
 
-  /** Wait until output streams close; omit the timeout to await physical completion.
-   * WindowsOwnedProcess closes only after its whole Job Object settles.
-   */
   async waitForOutputClose(
     timeoutMs?: number,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    return waitForProcessEvent(
-      this.#outputClosed,
-      this.#outputClose.promise,
-      timeoutMs,
-      signal,
-    );
+    return this.#outputClose.wait(this.#outputClosed, timeoutMs, signal);
   }
 
-  /** Bound additional retained bytes while still draining all later output. */
   limitAdditionalOutputBytes(maxBytes: number): void {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 0)
       throw new RangeError(
@@ -652,7 +680,6 @@ export class ProviderProcessSupervisor {
         : Math.min(this.#maxAggregateDiagnosticBytes, requestedLimit);
   }
 
-  /** Unreference inherited output pipes without closing streams shared with descendants. */
   unrefOutputStreams(): void {
     for (const stream of [
       this.launch.process.stdout,
@@ -664,7 +691,6 @@ export class ProviderProcessSupervisor {
     }
   }
 
-  /** Adopt only explicit inspection capabilities into this process owner's existing lifetime. */
   retainInspectionFailure(cause: unknown): void {
     for (const failure of processInspectionCleanupFailures(cause)) {
       const owner =
@@ -708,7 +734,6 @@ export class ProviderProcessSupervisor {
     };
   }
 
-  /** Retry only held inspection resources; success makes no process-cleanup claim. */
   async retryInspectionCleanup(): Promise<
     Result<void, ProviderProcessInspectionCleanup>
   > {
@@ -728,23 +753,30 @@ export class ProviderProcessSupervisor {
     };
   }
 
-  /** Share each stop attempt; incomplete cleanup retains ownership and permits retry. */
+  get cleanupRelease(): AnalysisCleanupReleaseClaim {
+    return this.#release;
+  }
+
   stop(
     options: ProviderProcessStopOptions = {},
   ): Promise<ProviderProcessStopResult> {
     if (this.launch.ownsProcessLifetime && this.#exitObservation === undefined)
       this.#stopRequested = true;
-    this.#stopPromise ??= this.#stop(options).then((result) => {
-      if (result.status === "incomplete") this.#stopPromise = undefined;
-      return result;
-    });
+    this.#stopPromise ??= this.#stop(options)
+      .then((result) => {
+        if (result.status === "incomplete") this.#stopPromise = undefined;
+        else if (result.status !== "not-owned") this.#release.confirm();
+        return result;
+      })
+      .catch((cause: unknown) => {
+        this.#stopPromise = undefined;
+        throw cause;
+      });
     return this.#stopPromise;
   }
 
-  /** Detach capture and process listeners after an adapter releases ownership. */
   dispose(): void {
     if (this.#disposed) return;
-    // Releasing capture before close cannot establish a complete output history.
     if (!this.#outputClosed) this.#outputIncomplete = true;
     this.#disposed = true;
     this.launch.process.stdout?.off("data", this.#onStdout);
@@ -756,9 +788,9 @@ export class ProviderProcessSupervisor {
     this.launch.process.off("exit", this.#onExit);
     this.launch.process.off("close", this.#onClose);
     this.launch.process.off("error", this.#onError);
+    this.launch.process.off("memory-limit", this.#onMemoryLimit);
   }
 
-  /** Release event-loop references so incomplete cleanup does not prevent host exit. */
   unref(): void {
     const process = this.launch.process;
     process.unref?.();
@@ -767,7 +799,6 @@ export class ProviderProcessSupervisor {
     (process.stderr as { unref?: () => void } | null | undefined)?.unref?.();
   }
 
-  /** Restore event-loop references when retrying supervised process cleanup. */
   ref(): void {
     const process = this.launch.process;
     process.ref?.();
@@ -781,7 +812,6 @@ export class ProviderProcessSupervisor {
   ): Promise<ProviderProcessStopResult> {
     if (this.launch.ownsProcessLifetime) {
       this.ref();
-      // Bound retention throughout termination and failed cleanup, including retries.
       this.limitAdditionalOutputBytes(MAX_LATE_OUTPUT_BYTES);
     }
     let completed = false;
@@ -789,8 +819,6 @@ export class ProviderProcessSupervisor {
       const result = await this.#stopWithin(options);
       completed = result.status !== "incomplete";
       if (completed && result.status !== "not-owned" && !this.#outputClosed) {
-        // Exit proves process lifetime only. Bound final retention while draining
-        // inherited pipes; a lost output tail does not revoke verified cleanup.
         if (!(await this.waitForOutputClose(OUTPUT_CLOSE_GRACE_MS))) {
           this.#outputIncomplete = true;
           this.unref();
@@ -812,19 +840,21 @@ export class ProviderProcessSupervisor {
       if (this.#inspectionCleanup.size > 0)
         return this.#inspectionStopFailure(
           [...this.#inspectionCleanup.values()]
-            .map(({ cause }) =>
-              cause instanceof Error ? cause.message : String(cause),
-            )
+            .map(({ cause }) => errorMessage(cause))
             .join("; "),
         );
       if (this.launch.cleanup !== undefined) {
+        if (
+          options.termination !== undefined &&
+          options.cleanupResult === undefined &&
+          this.#exitObservation === undefined &&
+          this.launch.requestStop?.(options.termination.signal) === true
+        )
+          await this.waitForExit(options.termination.graceMs);
         const graceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
         const exitObservedBeforeCleanup = this.#exitObservation !== undefined;
         const cleanup = await this.#ownedCleanup(options.cleanupResult);
         if (!cleanup.cleaned) {
-          // Process tables can show the launcher mid-exit until verification
-          // gives up. The supervisor's own exit observation is positive proof
-          // that verification lacked, so verify again only after it arrives.
           if (exitObservedBeforeCleanup || !(await this.waitForExit(graceMs)))
             return incompleteCleanup(cleanup);
           const settled = await this.launch.cleanup();
@@ -939,7 +969,6 @@ export class ProviderProcessSupervisor {
         : Math.max(0, streamLimit - capture.bytes);
     let truncated: boolean;
     if (this.#options.diagnosticRetention === "tail") {
-      // The stream may give up its own earlier bytes to keep these.
       const limit = Math.min(
         capture.bytes + aggregateRemaining,
         streamLimit ?? Number.MAX_SAFE_INTEGER,
@@ -970,41 +999,175 @@ export class ProviderProcessSupervisor {
   #recordExit(code: number | null, signal: NodeJS.Signals | null): void {
     if (this.#exitObservation !== undefined) return;
     this.#exitObservation = { code, signal };
-    this.#exit.resolve(this.#exitObservation);
-    this.#options.onDiagnostic?.({
-      type: "exit",
-      code,
-      signal,
-      snapshot: this.snapshot(),
-    });
+    this.#exit.notify();
+    const onDiagnostic = this.#options.onDiagnostic;
+    if (onDiagnostic === undefined) return;
+    const raw = this.#captureSnapshotRaw();
+    onDiagnostic(
+      diagnosticEventWithLazySnapshot({ type: "exit", code, signal }, raw),
+    );
   }
 }
 
+interface RawRuntimeExhaustion {
+  readonly runtime: ManagedRuntime;
+  readonly stream: "stdout" | "stderr";
+  readonly token: RawProcessOutputToken;
+}
+
+interface RawOutputCapture {
+  readonly chunks: readonly Buffer[];
+  readonly bytes: number;
+  readonly observedBytes: number;
+}
+
+interface RawProviderProcessSnapshot {
+  readonly diagnosticTruncated: boolean;
+  readonly stdout: RawOutputCapture;
+  readonly stderr: RawOutputCapture;
+  readonly exitCode: number | null | undefined;
+  readonly signal: NodeJS.Signals | null | undefined;
+  readonly memoryLimitReached: boolean;
+  readonly stopRequested: boolean;
+  readonly outputIncomplete: boolean;
+  readonly runtimeExhaustion: RawRuntimeExhaustion | undefined;
+}
+
+const materializeRuntimeExhaustion = (
+  raw: RawRuntimeExhaustion,
+): RuntimeExhaustion =>
+  runtimeExhaustion(
+    raw.runtime,
+    raw.stream,
+    materializeProcessOutputToken(raw.token),
+  );
+
+const materializeProviderProcessSnapshot = (
+  raw: RawProviderProcessSnapshot,
+): ProviderProcessSnapshot => ({
+  ...(raw.diagnosticTruncated ? { diagnosticTruncated: true } : {}),
+  stdout: materializeCapturedOutput(
+    raw.stdout.chunks,
+    raw.stdout.bytes,
+    raw.stdout.observedBytes,
+  ),
+  stderr: materializeCapturedOutput(
+    raw.stderr.chunks,
+    raw.stderr.bytes,
+    raw.stderr.observedBytes,
+  ),
+  exitCode: raw.exitCode,
+  signal: raw.signal,
+  ...(raw.memoryLimitReached ? { memoryLimitReached: true } : {}),
+  ...(raw.stopRequested ? { stopRequested: true } : {}),
+  ...(raw.outputIncomplete ? { outputIncomplete: true } : {}),
+  ...(raw.runtimeExhaustion === undefined
+    ? {}
+    : {
+        runtimeExhaustion: materializeRuntimeExhaustion(raw.runtimeExhaustion),
+      }),
+});
+
+const diagnosticEventWithLazySnapshot = <
+  Event extends { readonly type: "exit" | "output-close" },
+>(
+  fields: Event,
+  raw: RawProviderProcessSnapshot,
+): Event & { readonly snapshot: ProviderProcessSnapshot } => {
+  let pending: RawProviderProcessSnapshot | undefined = raw;
+  let snapshot: ProviderProcessSnapshot | undefined;
+  return Object.defineProperty({ ...fields }, "snapshot", {
+    enumerable: true,
+    get() {
+      if (snapshot === undefined) {
+        snapshot = materializeProviderProcessSnapshot(pending!);
+        pending = undefined;
+      }
+      return snapshot;
+    },
+  }) as Event & { readonly snapshot: ProviderProcessSnapshot };
+};
+
+const EMPTY_CHUNKS: readonly Buffer[] = [];
+const DISCARDED_CHUNK = Buffer.alloc(0);
+const EMPTY_OUTPUT_BUFFER = Buffer.alloc(0);
+
+const materializeCapturedOutput = (
+  chunks: readonly Buffer[],
+  bytes: number,
+  observedBytes: number,
+): ProviderProcessSnapshot["stdout"] => {
+  const buffer =
+    chunks.length === 0
+      ? EMPTY_OUTPUT_BUFFER
+      : chunks.length === 1
+        ? chunks[0]!
+        : Buffer.concat(chunks, bytes);
+  return snapshotOutputBuffer(buffer, observedBytes);
+};
+
+const snapshotOutputBuffer = (
+  buffer: Buffer,
+  observedBytes: number,
+): ProviderProcessSnapshot["stdout"] => {
+  if (buffer.byteLength === 0) return { text: "", bytes: 0, observedBytes };
+  const text = buffer.toString("utf8");
+  const invalidUtf8 = !isStrictUtf8(buffer);
+  return {
+    text,
+    bytes: buffer.byteLength,
+    observedBytes,
+    ...(invalidUtf8 ? { invalidUtf8: true } : {}),
+  };
+};
+
 class ProcessOutputCapture {
-  readonly #chunks: Buffer[] = [];
+  #chunks: Buffer[] = [];
+  #head = 0;
+  #headOffset = 0;
+  #sharedChunks = false;
+  // not-an-allowance: retained length of a tail buffer that drops its front past the limit instead of refusing input.
   #bytes = 0;
-  /** Observed bytes before the first retained one, which tail retention dropped. */
   #start = 0;
 
   get bytes(): number {
     return this.#bytes;
   }
 
+  #activeChunks(): Buffer[] {
+    if (this.#head === 0 && this.#headOffset === 0) return this.#chunks;
+    const active = this.#chunks.slice(this.#head);
+    if (active.length > 0 && this.#headOffset > 0)
+      active[0] = active[0]!.subarray(this.#headOffset);
+    return active;
+  }
+
+  #mutableChunks(): Buffer[] {
+    if (this.#sharedChunks) {
+      this.#chunks = this.#chunks.slice();
+      this.#sharedChunks = false;
+    }
+    return this.#chunks;
+  }
+
   reset(): void {
-    this.#chunks.length = 0;
+    if (this.#sharedChunks) {
+      this.#chunks = [];
+      this.#sharedChunks = false;
+    } else {
+      this.#chunks.length = 0;
+    }
+    this.#head = 0;
+    this.#headOffset = 0;
     this.#bytes = 0;
     this.#start = 0;
   }
 
   append(chunk: Buffer): void {
     this.#bytes += chunk.byteLength;
-    this.#chunks.push(Buffer.from(chunk));
+    this.#mutableChunks().push(Buffer.from(chunk));
   }
 
-  /**
-   * Keep the latest `limit` bytes; returns how many observed bytes this
-   * dropped. A UTF-8 character the cut splits is dropped whole.
-   */
   appendTail(chunk: Buffer, limit: number): number {
     const before = this.#start;
     const kept = chunk.subarray(Math.max(0, chunk.byteLength - limit));
@@ -1015,34 +1178,66 @@ class ProcessOutputCapture {
     return this.#start - before;
   }
 
-  /** Drop the first `count` retained bytes and, after a cut, the rest of a character it split. */
   #dropFront(count: number, cut: boolean): void {
     let remaining = Math.max(0, count);
-    for (
-      let first = this.#chunks[0];
-      first !== undefined;
-      first = this.#chunks[0]
-    ) {
-      let drop = Math.min(remaining, first.byteLength);
-      // UTF-8 continuation bytes are 0b10xxxxxx.
+    while (this.#head < this.#chunks.length) {
+      const first = this.#chunks[this.#head]!;
+      const available = first.byteLength - this.#headOffset;
+      let drop = Math.min(remaining, available);
       while (
         cut &&
-        drop < first.byteLength &&
-        ((first[drop] ?? 0) & 0xc0) === 0x80
+        drop < available &&
+        ((first[this.#headOffset + drop] ?? 0) & 0xc0) === 0x80
       )
         drop += 1;
-      if (drop === first.byteLength) this.#chunks.shift();
-      else if (drop > 0) this.#chunks[0] = Buffer.from(first.subarray(drop));
       this.#bytes -= drop;
       this.#start += drop;
       remaining -= Math.min(remaining, drop);
-      if (drop < first.byteLength) return;
+      if (drop === available) {
+        this.#chunks[this.#head] = DISCARDED_CHUNK;
+        this.#head += 1;
+        this.#headOffset = 0;
+      } else {
+        if (drop > 0) this.#headOffset += drop;
+        break;
+      }
+    }
+    if (this.#head === this.#chunks.length) {
+      if (this.#sharedChunks) {
+        this.#chunks = [];
+        this.#sharedChunks = false;
+      } else {
+        this.#chunks.length = 0;
+      }
+      this.#head = 0;
+      this.#headOffset = 0;
+    } else if (this.#head >= 64 && this.#head * 2 >= this.#chunks.length) {
+      this.#chunks = this.#chunks.slice(this.#head);
+      this.#head = 0;
+      this.#sharedChunks = false;
     }
   }
 
+  snapshotRaw(observedBytes: number): RawOutputCapture {
+    if (this.#head >= this.#chunks.length)
+      return { chunks: EMPTY_CHUNKS, bytes: 0, observedBytes };
+    if (this.#head > 0 || this.#headOffset > 0) {
+      this.#chunks = this.#activeChunks();
+      this.#head = 0;
+      this.#headOffset = 0;
+    }
+    this.#sharedChunks = true;
+    return {
+      chunks: this.#chunks,
+      bytes: this.#bytes,
+      observedBytes,
+    };
+  }
+
   snapshot(observedBytes: number): ProviderProcessSnapshot["stdout"] {
-    return this.#snapshotBuffer(
-      Buffer.concat(this.#chunks, this.#bytes),
+    return materializeCapturedOutput(
+      this.#activeChunks(),
+      this.#bytes,
       observedBytes,
     );
   }
@@ -1051,13 +1246,17 @@ class ProcessOutputCapture {
     start: number,
     end: number,
   ): { stream: ProviderProcessSnapshot["stdout"]; complete: boolean } {
-    // Positions are observed bytes; the retained ones start at #start.
     const retainedEnd = this.#start + this.#bytes;
     const availableEnd = Math.max(this.#start, Math.min(end, retainedEnd));
     const availableStart = Math.min(Math.max(start, this.#start), availableEnd);
     const chunks: Buffer[] = [];
     let offset = this.#start;
-    for (const chunk of this.#chunks) {
+    for (let index = this.#head; index < this.#chunks.length; index += 1) {
+      const raw = this.#chunks[index]!;
+      const chunk =
+        index === this.#head && this.#headOffset > 0
+          ? raw.subarray(this.#headOffset)
+          : raw;
       const chunkEnd = offset + chunk.byteLength;
       const from = Math.max(availableStart, offset);
       const to = Math.min(availableEnd, chunkEnd);
@@ -1067,50 +1266,13 @@ class ProcessOutputCapture {
     }
     const buffer = Buffer.concat(chunks, availableEnd - availableStart);
     return {
-      stream: this.#snapshotBuffer(buffer, Math.max(0, end - start)),
+      stream: snapshotOutputBuffer(buffer, Math.max(0, end - start)),
       complete:
         start === end ||
         (start >= this.#start && start <= retainedEnd && end <= retainedEnd),
     };
   }
-
-  #snapshotBuffer(
-    buffer: Buffer,
-    observedBytes: number,
-  ): ProviderProcessSnapshot["stdout"] {
-    const text = buffer.toString("utf8");
-    let invalidUtf8 = false;
-    try {
-      new TextDecoder("utf-8", { fatal: true }).decode(buffer);
-    } catch {
-      invalidUtf8 = true;
-    }
-    return {
-      text,
-      bytes: buffer.byteLength,
-      observedBytes,
-      ...(invalidUtf8 ? { invalidUtf8: true } : {}),
-    };
-  }
 }
-
-interface Deferred<Value> {
-  readonly promise: Promise<Value>;
-  readonly resolve: (value: Value) => void;
-}
-
-const deferred = <Value>(): Deferred<Value> => {
-  let resolver: ((value: Value) => void) | undefined;
-  const promise = new Promise<Value>((resolve) => {
-    resolver = resolve;
-  });
-  return {
-    promise,
-    resolve: (value) => {
-      resolver?.(value);
-    },
-  };
-};
 
 const waitForSpawn = (child: ChildProcess): Promise<void> =>
   new Promise((resolve, reject) => {
@@ -1125,31 +1287,3 @@ const waitForSpawn = (child: ChildProcess): Promise<void> =>
     child.once("spawn", onSpawn);
     child.once("error", onError);
   });
-
-const waitForProcessEvent = async (
-  observed: boolean,
-  event: Promise<unknown>,
-  timeoutMs: number | undefined,
-  signal?: AbortSignal,
-): Promise<boolean> => {
-  if (observed) return true;
-  if (signal?.aborted === true) return false;
-  let timer: NodeJS.Timeout | undefined;
-  let onAbort: (() => void) | undefined;
-  try {
-    return await Promise.race([
-      event.then(() => true),
-      new Promise<boolean>((resolve) => {
-        if (timeoutMs !== undefined)
-          timer = setTimeout(() => resolve(false), Math.max(0, timeoutMs));
-        if (signal !== undefined) {
-          onAbort = () => resolve(false);
-          signal.addEventListener("abort", onAbort, { once: true });
-        }
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-    if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
-  }
-};

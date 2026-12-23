@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 
+import { projectAnalysisError } from "../../../src/domain/analysisErrorProjection.js";
 import {
-  processCaptureOwnershipUnavailableReason,
+  processCaptureHostRefusal,
   probeProcessCaptureCapability,
 } from "../../../src/process/capture/ProcessCaptureCapability.js";
 
@@ -13,6 +14,17 @@ describe("process capture capability diagnostics", () => {
         { code: "ERR_MODULE_NOT_FOUND" },
       ),
       guidance: /optional dependencies enabled/i,
+    },
+    {
+      cause: new Error(
+        "The PTY loader could not find the binary package for this platform",
+        {
+          cause: Object.assign(new Error("native package absent"), {
+            code: "MODULE_NOT_FOUND",
+          }),
+        },
+      ),
+      guidance: /native PTY module is missing.*optional dependencies enabled/i,
     },
     {
       cause: Object.assign(
@@ -30,6 +42,9 @@ describe("process capture capability diagnostics", () => {
     async ({ cause, guidance }) => {
       const capability = await probeProcessCaptureCapability({
         platform: "linux",
+        readRuntimeReport: () => ({
+          header: { glibcVersionCompiler: "2.36", glibcVersionRuntime: "2.36" },
+        }),
         loadPty: async () => {
           throw cause;
         },
@@ -41,6 +56,41 @@ describe("process capture capability diagnostics", () => {
       if (capability.available) throw new Error("Expected probe failure");
       expect(capability.reason).toContain(cause.message);
       expect(capability.reason).toMatch(guidance);
+    },
+  );
+
+  it.each([
+    () => ({ header: {} }),
+    () => ({ header: { glibcVersionRuntime: "2.36" } }),
+    () => {
+      throw new Error("report unavailable");
+    },
+  ])(
+    "refuses Linux capture without a glibc runtime before loading a PTY",
+    async (readRuntimeReport) => {
+      let loaded = false;
+      const capability = await probeProcessCaptureCapability({
+        platform: "linux",
+        readRuntimeReport,
+        loadPty: async () => {
+          loaded = true;
+          throw new Error("must not reach PTY loading");
+        },
+      });
+      expect(loaded).toBe(false);
+      if (capability.available)
+        throw new Error("expected Linux capture refusal");
+      const refusal = processCaptureHostRefusal("linux", readRuntimeReport);
+      if (refusal === undefined)
+        throw new Error("expected matching capture refusal");
+      expect(refusal.reason).toBe(capability.reason);
+      expect(projectAnalysisError(refusal)).toMatchObject({
+        code: "capability_unavailable",
+        details: { operation: "capture_process_scenario" },
+        remediation: {
+          action: "Run REA on a glibc-based Linux distribution or on macOS.",
+        },
+      });
     },
   );
 
@@ -67,12 +117,6 @@ describe("process capture capability diagnostics", () => {
         "requires the Apple Swift compiler via xcrun",
       ),
     });
-  });
-
-  it("keeps the ownership limitation separate from native PTY support", () => {
-    expect(processCaptureOwnershipUnavailableReason("win32")).toContain(
-      "Windows PTY process capture",
-    );
   });
 
   it("explains Windows capture admission before loading or spawning a PTY", async () => {

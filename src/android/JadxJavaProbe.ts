@@ -1,21 +1,31 @@
+import { capturedProviderOutput } from "../process/capturedProviderOutput.js";
 import type { ProcessInspectionFailure } from "../process/ProcessInspectionCleanup.js";
+import { launcherFailureOf } from "../process/launchFailure.js";
+import { classifyLaunchFailure } from "../process/classifyProviderOutcome.js";
 import { randomUUID } from "node:crypto";
-import type { RetainedResourceScope } from "../application/AnalysisProvider.js";
+import type { RetainedResourceScope } from "../ports/AnalysisProvider.js";
 import {
   AnalysisError,
   type AnalysisCapturedOutput,
 } from "../domain/analysisErrorBase.js";
 import {
-  AnalysisCancelledError,
   AnalysisCapabilityUnavailableError,
   AnalysisTimeoutError,
+  cancelledBy,
+  carriedReason,
 } from "../domain/analysisErrorCore.js";
 import { ProviderAdapterError } from "../domain/providerAdapterError.js";
-import { analysisErrorWithCleanupFailure } from "../domain/analysisErrorCleanup.js";
-import { jsonValueSchema, type JsonValue } from "../domain/jsonValue.js";
+import { ownershipPreparationError } from "../providers/ownedProcessAvailability.js";
+import { analysisErrorWithCleanupDependencies } from "../domain/analysisErrorCleanup.js";
+import {
+  InternalInvariantError,
+  invariantViolation,
+} from "../domain/internalInvariant.js";
+import type { JsonValue } from "../domain/jsonValue.js";
 import { err, ok, type Result } from "../domain/result.js";
 import {
   prepareOwnedCommand,
+  preparationHostCapacityFailure,
   runOwnedCommand,
   OwnedCommandFailure,
 } from "../process/OwnedCommand.js";
@@ -37,7 +47,6 @@ export interface JadxJavaProbeOptions {
   readonly resourceOwner: RetainedResourceScope;
   readonly signal?: AbortSignal | undefined;
   readonly operation?: string;
-  /** The Android operation owns this deadline; the probe also has its own bound. */
   readonly operationDeadline?: {
     readonly signal: AbortSignal;
     readonly timeoutMs: number;
@@ -49,7 +58,6 @@ export interface JadxJavaProbeOptions {
 }
 
 export interface JadxJavaProbeRefusal {
-  /** Actual preparation record; retained without changing timeout or fallback policy. */
   readonly inspectionFailure?: ProcessInspectionFailure;
   readonly code:
     | "runtime_missing"
@@ -72,18 +80,6 @@ const refusal = (
 ): Result<never, JadxJavaProbeRefusal> =>
   err({ code, message, diagnostics, kind });
 
-const capturedOutput = (
-  snapshot: ProviderProcessSnapshot,
-): AnalysisCapturedOutput => ({
-  stdout: snapshot.stdout.text,
-  stderr: snapshot.stderr.text,
-  stdout_bytes: snapshot.stdout.observedBytes,
-  stderr_bytes: snapshot.stderr.observedBytes,
-  truncated:
-    snapshot.diagnosticTruncated === true || snapshot.outputIncomplete === true,
-  exit_code: snapshot.exitCode ?? null,
-  signal: snapshot.signal ?? null,
-});
 const projectRefusal = (
   failure: JadxJavaProbeRefusal,
   operation: string,
@@ -107,7 +103,9 @@ const projectRefusal = (
     },
   );
 };
-/** Interpret one complete module listing before joining final cleanup. */
+
+export const JADX_JVM_BASE_ARGUMENTS = ["-XX:-UsePerfData"] as const;
+
 export const inspectJadxJava = async (
   java: string,
   environment: Readonly<Record<string, string | undefined>>,
@@ -122,7 +120,7 @@ export const inspectJadxJava = async (
         await runOwnedCommand(
           {
             command: java,
-            arguments: ["--list-modules"],
+            arguments: ["--list-modules", ...JADX_JVM_BASE_ARGUMENTS],
             runId: randomUUID(),
             expectedCommand: null,
             hostEnvironment: environment,
@@ -144,7 +142,9 @@ export const inspectJadxJava = async (
           },
         );
         if (observed === undefined)
-          throw new Error("Java probe completed without an observation");
+          throw invariantViolation(
+            "Java probe completed without an observation",
+          );
         return observed;
       } catch (cause: unknown) {
         const command =
@@ -155,7 +155,7 @@ export const inspectJadxJava = async (
             ? preparation instanceof DarwinProcessOwnershipInspectionError
               ? preparation.capturedOutput
               : undefined
-            : capturedOutput(command.snapshot);
+            : capturedProviderOutput(command.snapshot);
         const inspectionCancellation =
           command === undefined || command.preparationFailure !== undefined
             ? processInspectionCancellationError(cause, operation)
@@ -166,6 +166,7 @@ export const inspectJadxJava = async (
           "jadx",
           operation,
         );
+        const hostConstraint = hostLaunchConstraint(command, cause);
         let primary: AnalysisError;
         if (observed !== undefined && !observed.ok) {
           if (cleanups.length === 0) return observed;
@@ -176,7 +177,6 @@ export const inspectJadxJava = async (
         ) {
           const reason = command.cancellation.reason;
           const errorOptions = {
-            cause: reason,
             ...(output === undefined ? {} : { capturedOutput: output }),
             ...(observed?.ok === true
               ? {
@@ -197,13 +197,14 @@ export const inspectJadxJava = async (
                   options.operationDeadline.timeoutMs,
                   {
                     ...errorOptions,
+                    cause: reason,
                     ...jadxOperationTimeoutGuidance(
                       options.operationDeadline.timeoutMs,
                     ),
                   },
                 )
               : (inspectionCancellation ??
-                new AnalysisCancelledError(operation, errorOptions));
+                cancelledBy(operation, carriedReason(reason), errorOptions));
         } else if (inspectionCancellation !== undefined) {
           primary = inspectionCancellation;
         } else if (
@@ -221,25 +222,33 @@ export const inspectJadxJava = async (
               },
             },
           });
-        } else if (preparation !== undefined && command?.reason !== "timeout") {
+        } else if (
+          preparation !== undefined &&
+          command?.reason !== "timeout" &&
+          hostConstraint === undefined
+        ) {
+          primary = ownershipPreparationError("jadx", operation, cause, output);
+        } else if (cause instanceof AnalysisError) {
+          primary = cause;
+        } else if (cause instanceof InternalInvariantError) {
           primary = new ProviderAdapterError("jadx", operation, {
             cause,
             ...(output === undefined ? {} : { capturedOutput: output }),
-            diagnostics: {
-              stage: "ownership_preparation",
-              ...(!(
-                preparation instanceof DarwinProcessOwnershipInspectionError
-              ) || preparation.compilerOutcome === undefined
-                ? {}
-                : {
-                    compiler_outcome: jsonValueSchema.parse(
-                      preparation.compilerOutcome,
-                    ),
-                  }),
+          });
+        } else if (hostConstraint !== undefined) {
+          primary = classifyLaunchFailure(hostConstraint, {
+            providerId: "jadx",
+            operation,
+            fixedArguments: true,
+            command: java,
+            details: {
+              cause,
+              diagnostics: {
+                java_executable: java,
+                phase: "module-inspection",
+              },
             },
           });
-        } else if (cause instanceof AnalysisError) {
-          primary = cause;
         } else {
           const failure = commandProbeRefusal(
             java,
@@ -255,11 +264,11 @@ export const inspectJadxJava = async (
           primary = projectRefusal(failure, operation, cause, output);
         }
         for (const cleanup of cleanups)
-          primary = analysisErrorWithCleanupFailure(
+          primary = analysisErrorWithCleanupDependencies(
             primary,
             cleanup,
             operation,
-          ).bindCleanupDependencies([primary, cleanup]);
+          );
         throw bindProcessInspectionCancellations(cause, primary, operation);
       }
     });
@@ -267,6 +276,18 @@ export const inspectJadxJava = async (
     if (cause instanceof AnalysisError) throw cause;
     throw analysisClientFailureForOperation(cause, "jadx", operation);
   }
+};
+
+const hostLaunchConstraint = (
+  command: Pick<OwnedCommandFailure, "processError"> | undefined,
+  cause: unknown,
+) => {
+  const launch =
+    preparationHostCapacityFailure(cause) ??
+    launcherFailureOf(command?.processError ?? cause);
+  return launch?.kind === "host-exhausted" || launch?.kind === "argument-list"
+    ? launch
+    : undefined;
 };
 
 const commandProbeRefusal = (
@@ -278,26 +299,28 @@ const commandProbeRefusal = (
   timeoutMs: number,
 ): JadxJavaProbeRefusal => {
   const output =
-    command?.snapshot == null ? undefined : capturedOutput(command.snapshot);
+    command?.snapshot == null
+      ? undefined
+      : capturedProviderOutput(command.snapshot);
   const processError =
     command?.processError ?? (cause instanceof Error ? cause : undefined);
   const systemCode =
     processError === undefined ? undefined : Reflect.get(processError, "code");
+  const missing = launcherFailureOf(processError)?.kind === "missing";
   const limited = command?.reason === "output-limit";
   const timedOut = command?.reason === "timeout";
   return {
-    code:
-      systemCode === "ENOENT"
-        ? "runtime_missing"
-        : limited || timedOut
-          ? "version_unresolved"
-          : "runtime_unavailable",
-    kind: systemCode === "ENOENT" ? "java_runtime" : "java_probe",
+    code: missing
+      ? "runtime_missing"
+      : limited || timedOut
+        ? "version_unresolved"
+        : "runtime_unavailable",
+    kind: missing ? "java_runtime" : "java_probe",
     message: limited
       ? `The selected Java launcher ${java} exceeded the ${String(JAVA_MODULE_LISTING_MAX_OUTPUT_BYTES)}-byte module-listing output budget. This release has no runtime override. REA retained partial output but could not establish compiler or version availability. Inspect the selected launcher for verbose or unbounded output; java --list-modules should return a concise module listing. REA_JADX_OPERATION_TIMEOUT_MS does not raise this probe.`
       : timedOut
         ? `The selected Java launcher ${java} did not finish the module-listing probe within ${String(timeoutMs)} ms. This release has no runtime override. Inspect its startup responsiveness and verify it with java --list-modules. REA_JADX_OPERATION_TIMEOUT_MS does not raise this probe.`
-        : `Cannot inspect selected Java runtime ${java}: ${systemCode === "ENOENT" ? "spawn java ENOENT" : cause instanceof Error ? cause.message : cause === undefined ? `exit ${String(output?.exit_code ?? "unknown")}${output?.signal == null ? "" : ` (${output.signal})`}` : String(cause)}. Review the selected launcher and retained diagnostics.`,
+        : `Cannot inspect selected Java runtime ${java}: ${missing ? `spawn java ${String(systemCode)}` : cause instanceof Error ? cause.message : cause === undefined ? `exit ${String(output?.exit_code ?? "unknown")}${output?.signal == null ? "" : ` (${output.signal})`}` : String(cause)}. Review the selected launcher and retained diagnostics.`,
     diagnostics: {
       java_executable: java,
       phase: "module-inspection",

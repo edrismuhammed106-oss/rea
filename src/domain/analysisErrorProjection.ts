@@ -1,18 +1,24 @@
 import { projectArtifactIntegrityDetails } from "./artifactIntegrity.js";
+import type { AnalysisErrorProjectionTags } from "./analysisErrorProjectionSchema.js";
 import {
   cleanupRetryRecovery,
   cleanupRetryRemediation,
   type AnalysisErrorRecovery,
 } from "./analysisErrorRecovery.js";
-import { jsonValueSchema, type JsonValue } from "./jsonValue.js";
+import {
+  jsonValueSchema,
+  serializedJsonValueSchema,
+  type JsonValue,
+} from "./jsonValue.js";
 import { isImmutableJsonSnapshot } from "./immutableJson.js";
 
 import {
   analysisErrorCategory,
   UNRETAINED_EVIDENCE_EXPORT_GUIDANCE,
+  analysisErrorRelatedInputs,
   analysisErrorRemediationAction,
   analysisErrorUserMessage,
-  assertKnownAnalysisErrorTag,
+  assertKnownAnalysisError,
   hasAnalysisContinuingCallerGuidance,
 } from "./analysisErrorPresentation.js";
 import {
@@ -20,13 +26,17 @@ import {
   AnalysisArtifactChangedError,
   AnalysisCancelledError,
   AnalysisCapabilityUnavailableError,
-  AnalysisUnsupportedTargetError,
+  AnalysisTargetFailureError,
   AnalysisInputError,
   AnalysisOutputError,
   AnalysisTimeoutError,
   AnalysisResourceConstraintError,
 } from "./analysisErrorCore.js";
-import { ArtifactOperationError } from "./artifactOperationError.js";
+import { targetFailureDetails } from "./targetFailure.js";
+import {
+  ArtifactOperationError,
+  integrityCheckMeansChanged,
+} from "./artifactOperationError.js";
 import {
   BinaryTargetError,
   ConfigurationError,
@@ -38,17 +48,9 @@ import {
   EvidenceIntegrityError,
   EvidenceReferenceError,
 } from "./evidenceErrors.js";
-import {
-  HopperCancelledError,
-  HopperProcessError,
-  HopperRemoteError,
-  HopperStartError,
-  HopperTimeoutError,
-} from "./hopperErrors.js";
 import { ProviderAdapterError } from "./providerAdapterError.js";
 import { ProviderSelectionError } from "./providerSelectionError.js";
 import { UnknownRegistryError } from "./unknownRegistryError.js";
-import { providerRetryAction } from "./providerOperationHealth.js";
 import {
   primaryAnalysisError,
   resolvedAnalysisError,
@@ -56,60 +58,63 @@ import {
   type AnalysisCallerLifetime,
   type AnalysisError,
   type AnalysisErrorOptions,
-  type AnalysisErrorTag,
+  type AnalysisRelatedInputs,
 } from "./analysisErrorBase.js";
-import { invocationSettingLimit } from "./analysisSettingDefinitions.js";
+import { invocationLimit } from "./analysisSettingDefinitions.js";
+import { analysisErrorRefusal } from "./analysisErrorRefusal.js";
+import { analysisRefusalDetails } from "./analysisRefusal.js";
+import {
+  classifyAnalysisError,
+  type AnalysisRetryClass,
+} from "./analysisErrorClassification.js";
+import { isRecord } from "../kernel/isRecord.js";
+import { reportedParseLimit } from "./parseFailure.js";
 
-/**
- * Project expected failures into exhaustive, secret-safe caller fields. The
- * default describes a continuing caller, such as an MCP connection, and is
- * also the adapter-independent form retained inside Evidence. An adapter that
- * releases its provider session and runtime after this request, such as a
- * one-shot CLI command, passes `"invocation"`.
- */
-export const projectAnalysisError = (
+const relatedInputDetails = (
+  related: AnalysisRelatedInputs | undefined,
+): Record<string, JsonValue> => ({
+  ...(related?.parameters === undefined || related.parameters.length === 0
+    ? {}
+    : { related_parameters: [...related.parameters] }),
+  ...(related?.operations === undefined || related.operations.length === 0
+    ? {}
+    : { related_operations: [...related.operations] }),
+  ...(related?.providers === undefined || related.providers.length === 0
+    ? {}
+    : { related_providers: [...related.providers] }),
+});
+
+const projectTopLevelError = (
   error: AnalysisError,
-  callerLifetime: AnalysisCallerLifetime = "continuing",
+  callerLifetime: AnalysisCallerLifetime,
+  omit?: "captured-output" | "partial-observation",
 ): AnalysisErrorProjection =>
   projectError(
     error,
     {
-      capturedOutput: true,
-      partialObservation: true,
+      capturedOutput: omit !== "captured-output",
+      partialObservation: omit !== "partial-observation",
       secondary: true,
     },
     callerLifetime,
   );
 
-/** Cleanup history references output retained by its enclosing error owner. */
+export const projectAnalysisError = (
+  error: AnalysisError,
+  callerLifetime: AnalysisCallerLifetime = "continuing",
+): AnalysisErrorProjection => projectTopLevelError(error, callerLifetime);
+
 export const projectAnalysisErrorWithoutCapturedOutput = (
   error: AnalysisError,
   callerLifetime: AnalysisCallerLifetime = "continuing",
 ): AnalysisErrorProjection =>
-  projectError(
-    error,
-    {
-      capturedOutput: false,
-      partialObservation: true,
-      secondary: true,
-    },
-    callerLifetime,
-  );
+  projectTopLevelError(error, callerLifetime, "captured-output");
 
-/** Bounded fallback when the completed observation itself cannot be delivered. */
 export const projectAnalysisErrorWithoutPartialObservation = (
   error: AnalysisError,
   callerLifetime: AnalysisCallerLifetime = "continuing",
 ): AnalysisErrorProjection =>
-  projectError(
-    error,
-    {
-      capturedOutput: true,
-      partialObservation: false,
-      secondary: true,
-    },
-    callerLifetime,
-  );
+  projectTopLevelError(error, callerLifetime, "partial-observation");
 
 export interface UnretainedEvidenceCandidate {
   readonly field: "partial_observation" | "completed_observation";
@@ -117,7 +122,14 @@ export interface UnretainedEvidenceCandidate {
   readonly value: JsonValue;
 }
 
-/** Enumerate recoveries owned by this projection, including secondary failures. */
+const unretainedObservation = (value: JsonValue | undefined) =>
+  isRecord(value) &&
+  (value.kind === "unretained-evidence" ||
+    value.kind === "unretained-observation" ||
+    value.kind === "inline-evidence")
+    ? value
+    : undefined;
+
 export function* unretainedEvidenceCandidates(
   projected: AnalysisErrorProjection,
   secondaryPath: readonly number[] = [],
@@ -126,33 +138,15 @@ export function* unretainedEvidenceCandidates(
     "partial_observation",
     "completed_observation",
   ] as const) {
-    const value = projected.details?.[field];
-    if (
-      typeof value === "object" &&
-      value !== null &&
-      !Array.isArray(value) &&
-      (value.kind === "unretained-evidence" ||
-        value.kind === "unretained-observation" ||
-        value.kind === "inline-evidence")
-    )
-      yield { field, secondaryPath, value };
+    const value = unretainedObservation(projected.details?.[field]);
+    if (value !== undefined) yield { field, secondaryPath, value };
   }
   const secondary = projected.details?.secondary_failures;
   if (!Array.isArray(secondary)) return;
   for (const [index, failure] of secondary.entries()) {
-    if (
-      typeof failure !== "object" ||
-      failure === null ||
-      Array.isArray(failure)
-    )
-      continue;
+    if (!isRecord(failure)) continue;
     const remediation = failure.remediation;
-    if (
-      typeof remediation !== "object" ||
-      remediation === null ||
-      Array.isArray(remediation) ||
-      typeof remediation.action !== "string"
-    )
+    if (!isRecord(remediation) || typeof remediation.action !== "string")
       continue;
     yield* unretainedEvidenceCandidates(
       failure as unknown as AnalysisErrorProjection,
@@ -161,7 +155,6 @@ export function* unretainedEvidenceCandidates(
   }
 }
 
-/** Omit one explicitly unretained recovery when a complete reply cannot fit. */
 export const omitUnretainedEvidenceFromError = (
   projected: AnalysisErrorProjection,
   limit: {
@@ -176,12 +169,7 @@ export const omitUnretainedEvidenceFromError = (
     const secondary = projected.details?.secondary_failures;
     if (!Array.isArray(secondary) || index === undefined) return undefined;
     const failure = secondary[index];
-    if (
-      typeof failure !== "object" ||
-      failure === null ||
-      Array.isArray(failure)
-    )
-      return undefined;
+    if (!isRecord(failure)) return undefined;
     const omitted = omitUnretainedEvidenceFromError(
       failure as unknown as AnalysisErrorProjection,
       limit,
@@ -198,25 +186,11 @@ export const omitUnretainedEvidenceFromError = (
       },
     };
   }
-  const partial = projected.details?.[field];
-  if (
-    typeof partial !== "object" ||
-    partial === null ||
-    Array.isArray(partial) ||
-    (partial.kind !== "unretained-evidence" &&
-      partial.kind !== "unretained-observation" &&
-      partial.kind !== "inline-evidence")
-  ) {
-    return undefined;
-  }
+  const partial = unretainedObservation(projected.details?.[field]);
+  if (partial === undefined) return undefined;
   const { [field]: _partial, ...details } = projected.details!;
   const evidence = partial.evidence;
-  const evidenceId =
-    typeof evidence === "object" &&
-    evidence !== null &&
-    !Array.isArray(evidence)
-      ? evidence.evidence_id
-      : undefined;
+  const evidenceId = isRecord(evidence) ? evidence.evidence_id : undefined;
   const retention =
     partial.kind === "inline-evidence"
       ? typeof partial.retention === "string"
@@ -244,7 +218,6 @@ export const omitUnretainedEvidenceFromError = (
   };
 };
 
-/** Explain the delivered omission without inferring ledger membership. */
 export const recoveryOmissionRemediation = (retention: string): string =>
   retention === "unretained"
     ? "The omitted observation was not retained and could not fit within MCP delivery limits."
@@ -252,20 +225,12 @@ export const recoveryOmissionRemediation = (retention: string): string =>
       ? "The omitted observation's retention is unknown, and it could not fit within MCP delivery limits."
       : "The observation could not fit within MCP delivery limits.";
 
-/** A child failure embedded in a composed error's diagnostics. */
 export interface AnalysisChildFailure {
   readonly error: AnalysisError;
-  /** Omit output that the composing error already retains. */
   readonly capturedOutput?: "omit";
-  /** Omit recovery facts retained by the composing error. */
   readonly omitRecovery?: boolean;
 }
 
-/**
- * Record child failures as composition-time snapshots, so cleanup history
- * keeps the state it had. The invocation form is recorded only when a child's
- * projection depends on the caller lifetime; the final projection selects it.
- */
 export const childFailureDiagnostics = (
   children: Readonly<Record<string, AnalysisChildFailure>>,
   diagnostics: Readonly<Record<string, JsonValue>> = {},
@@ -306,7 +271,6 @@ export const childFailureDiagnostics = (
       };
 };
 
-/** Check the primary chain and the secondary failures included in its projection. */
 const projectionDependsOnCallerLifetime = (
   error: AnalysisError,
   includeSecondary: boolean,
@@ -377,6 +341,16 @@ const projectError = (
     owner = owner.cleanupPrimary
   )
     partialObservation = owner.partialObservation;
+  let argumentObservations =
+    composed.argumentObservations.length > 0
+      ? composed.argumentObservations
+      : error.argumentObservations;
+  for (
+    let owner = composed.cleanupPrimary;
+    argumentObservations.length === 0 && owner !== undefined;
+    owner = owner.cleanupPrimary
+  )
+    argumentObservations = owner.argumentObservations;
   const completedSourceObservation =
     publication?.completed.kind === "omitted"
       ? undefined
@@ -388,8 +362,6 @@ const projectError = (
           source_closure: publication.completed.source_closure,
         }
       : undefined;
-  // A finalizer can add a report above the semantic primary, including while
-  // its cleanup is pending or beneath another cleanup composition.
   let cleanupReport = composed.cleanupReport;
   for (
     let owner = composed.cleanupPrimary;
@@ -397,12 +369,13 @@ const projectError = (
     owner = owner.cleanupPrimary
   )
     cleanupReport = owner.cleanupReport;
-  assertKnownAnalysisErrorTag(error._tag);
+  assertKnownAnalysisError(error);
   const primary = primaryAnalysisError(error);
-  assertKnownAnalysisErrorTag(primary._tag);
+  assertKnownAnalysisError(primary);
   const underlyingCode = underlyingErrorCode(primary);
   const code = error.cleanupIncomplete ? "cleanup_incomplete" : underlyingCode;
   const primaryDetails = errorDetails(primary);
+  const refusal = analysisErrorRefusal(primary);
   const unknownPublication =
     composed.workflowUnknownPublication ?? primary.workflowUnknownPublication;
   const details = {
@@ -424,9 +397,13 @@ const projectError = (
       : {
           limit:
             callerLifetime === "invocation"
-              ? { ...invocationSettingLimit(primary.limit) }
+              ? { ...invocationLimit(primary.limit) }
               : { ...primary.limit },
         }),
+    ...(refusal === undefined
+      ? {}
+      : { refusal: analysisRefusalDetails(refusal) }),
+    ...relatedInputDetails(analysisErrorRelatedInputs(primary)),
     ...(!options.secondary || secondary.size === 0
       ? {}
       : {
@@ -475,7 +452,19 @@ const projectError = (
       : {
           partial_observation: isImmutableJsonSnapshot(partialObservation)
             ? partialObservation
-            : jsonValueSchema.parse(partialObservation),
+            : serializedJsonValueSchema.parse(partialObservation),
+        }),
+    ...(!options.partialObservation || argumentObservations.length === 0
+      ? {}
+      : {
+          argument_observations: argumentObservations.map(
+            ({ argument, observation }) => ({
+              argument,
+              observation: isImmutableJsonSnapshot(observation)
+                ? observation
+                : jsonValueSchema.parse(observation),
+            }),
+          ),
         }),
     ...(!options.partialObservation || completedSourceObservation === undefined
       ? {}
@@ -490,13 +479,13 @@ const projectError = (
       ? {}
       : { completed_observation_omitted: completedSourceOmission }),
   };
-  // The retained cleanup owner's retry precedes the failed operation's hint.
   const cleanupRetry = error.cleanupRetry;
   const recovery =
     cleanupRetry === undefined
       ? errorRecovery(error)
       : cleanupRetryRecovery(cleanupRetry);
   const remediation = analysisErrorRemediationAction(error, callerLifetime);
+  const retryClass = analysisErrorRetry(error);
   const includesUnretainedEvidence =
     options.partialObservation &&
     [partialObservation, completedSourceObservation].some(
@@ -521,19 +510,8 @@ const projectError = (
     code,
     category: analysisErrorCategory(error),
     message: analysisErrorUserMessage(error, callerLifetime),
-    retryable:
-      RETRYABLE_CODES.has(code) ||
-      (error instanceof AnalysisCapabilityUnavailableError &&
-        error.retryable) ||
-      (error._tag === "ProcessCaptureError" &&
-        "retryable" in error &&
-        error.retryable === true) ||
-      (error instanceof ArtifactOperationError &&
-        error.readerLimit?.can_increase === true &&
-        !error.cleanupIncomplete) ||
-      (code === "resource_constraint" &&
-        error instanceof AnalysisResourceConstraintError &&
-        (error.retryable ?? error.resource === "capacity")),
+    retryable: retryClass === "same_call",
+    retry_class: retryClass,
     remediation: {
       action:
         cleanupRetry === undefined
@@ -543,6 +521,15 @@ const projectError = (
     ...(recovery === undefined ? {} : { recovery }),
     ...(Object.keys(details).length === 0 ? {} : { details }),
   };
+};
+
+export const analysisErrorRetry = (
+  error: AnalysisError,
+): AnalysisRetryClass => {
+  const { retry } = classifyAnalysisError(primaryAnalysisError(error));
+  return retry === "same_call" && error.cleanupIncomplete
+    ? "change_first"
+    : retry;
 };
 
 const errorRecovery = (
@@ -563,153 +550,15 @@ const errorRecovery = (
 
 const underlyingErrorCode = (
   error: AnalysisError,
-): AnalysisErrorProjection["code"] => {
-  if (
-    error instanceof HopperRemoteError &&
-    error.diagnosticType === "invalid_request"
-  )
-    return "invalid_request";
-  if (error instanceof ProviderSelectionError)
-    return error.reason === "provider_unavailable"
-      ? "provider_unavailable"
-      : "capability_unavailable";
-  if (error instanceof BrowserObservationError)
-    return error.userCategory === "cancelled"
-      ? "cancelled"
-      : BROWSER_ERROR_CODES[error.reason];
-  if (error instanceof ArtifactOperationError)
-    return artifactOperationCode(error);
-  if (error instanceof BinaryTargetError)
-    return error.constraint === "load_selection_rejected"
-      ? "invalid_request"
-      : error.systemCode === undefined
-        ? "target_unavailable"
-        : "access_denied";
-  if (error instanceof EvidenceFileError) return evidenceFileCode(error.reason);
-  if (error instanceof UnknownRegistryError)
-    return unknownRegistryCode(error.reason);
-  if (error._tag === "ProcessCaptureError") return processCaptureCode(error);
-  return staticErrorCode(error._tag);
-};
-
-const BROWSER_ERROR_CODES: Readonly<
-  Record<BrowserObservationError["reason"], AnalysisErrorProjection["code"]>
-> = {
-  endpoint_unreachable: "provider_unavailable",
-  invalid_endpoint_response: "unreadable_output",
-  target_not_found: "target_unavailable",
-  target_not_allowed: "target_unavailable",
-  service_worker_blocked: "target_unavailable",
-  target_changed: "target_unavailable",
-  target_session_detached: "target_unavailable",
-  protocol_error: "unreadable_output",
-  disconnected: "provider_unavailable",
-  payload_limit: "truncated",
-  window_not_found: "unreadable_output",
-  window_metadata_missing: "unreadable_output",
-  process_ownership_unavailable: "unreadable_output",
-  cleanup_failed: "execution_failure",
-  cancelled: "cancelled",
-  timeout: "provider_timeout",
-};
-
-const artifactOperationCode = (
-  error: ArtifactOperationError,
-): AnalysisErrorProjection["code"] => {
-  if (error.reason === "integrity" && error.artifactDetails !== undefined)
-    return "artifact_integrity_mismatch";
-  if (error.reason === "limit") return "truncated";
-  if (error.reason === "cancelled") return "cancelled";
-  return "artifact_operation_failed";
-};
-
-const evidenceFileCode = (
-  reason: EvidenceFileError["reason"],
-): AnalysisErrorProjection["code"] => {
-  if (reason === "invalid-json") return "evidence_integrity_mismatch";
-  if (reason === "path-limit" || reason === "storage-limit")
-    return "resource_constraint";
-  // A missing, non-file or already-existing path is the caller's selection.
-  if (reason === "io") return "execution_failure";
-  return "invalid_request";
-};
-
-const unknownRegistryCode = (
-  reason: UnknownRegistryError["reason"],
-): AnalysisErrorProjection["code"] => {
-  if (reason === "revision-conflict") return "revision_conflict";
-  if (reason === "already-exists" || reason === "constraint")
-    return "invalid_request";
-  if (reason === "limit") return "truncated";
-  if (reason === "integrity") return "evidence_integrity_mismatch";
-  return "execution_failure";
-};
-
-const processCaptureCode = (
-  error: AnalysisError,
-): AnalysisErrorProjection["code"] => {
-  if (error.cleanupIncomplete) return "cleanup_incomplete";
-  if (error.userCategory === "cancelled") return "cancelled";
-  return "process_capture_failed";
-};
-
-type SpecializedErrorTag =
-  | "ArtifactOperationError"
-  | "BinaryTargetError"
-  | "BrowserObservationError"
-  | "EvidenceFileError"
-  | "ProcessCaptureError"
-  | "ProviderSelectionError"
-  | "UnknownRegistryError";
-
-const STATIC_ERROR_CODES = {
-  AnalysisProtocolError: "unreadable_output",
-  AnalysisOutputError: "unreadable_output",
-  HopperProtocolError: "unreadable_output",
-  AnalysisInputError: "invalid_request",
-  AnalysisAccessDeniedError: "access_denied",
-  AnalysisArtifactChangedError: "artifact_changed",
-  AnalysisCapabilityUnavailableError: "capability_unavailable",
-  AnalysisUnsupportedTargetError: "unsupported_target",
-  AnalysisCancelledError: "cancelled",
-  HopperCancelledError: "cancelled",
-  AnalysisTimeoutError: "provider_timeout",
-  AnalysisResourceConstraintError: "resource_constraint",
-  HopperTimeoutError: "provider_timeout",
-  HopperProcessError: "provider_unavailable",
-  HopperStartError: "provider_unavailable",
-  ConfigurationError: "configuration_invalid",
-  NoBinaryOpenError: "target_unavailable",
-  EvidenceIntegrityError: "evidence_integrity_mismatch",
-  ProviderAdapterError: "execution_failure",
-  HopperRemoteError: "execution_failure",
-} as const satisfies Readonly<
-  Record<
-    Exclude<AnalysisErrorTag, SpecializedErrorTag>,
-    AnalysisErrorProjection["code"]
-  >
->;
-
-const staticErrorCode = (
-  tag: AnalysisErrorTag,
-): AnalysisErrorProjection["code"] => {
-  switch (tag) {
-    case "ArtifactOperationError":
-    case "BinaryTargetError":
-    case "BrowserObservationError":
-    case "EvidenceFileError":
-    case "ProcessCaptureError":
-    case "ProviderSelectionError":
-    case "UnknownRegistryError":
-      throw new TypeError(`Unhandled specialized analysis error: ${tag}`);
-    default:
-      return STATIC_ERROR_CODES[tag];
-  }
-};
+): AnalysisErrorProjection["code"] =>
+  error._tag === "ProcessCaptureError" && error.cleanupIncomplete
+    ? "cleanup_incomplete"
+    : classifyAnalysisError(error).code;
 
 const errorDetails = (
   error: AnalysisError,
 ): Readonly<Record<string, JsonValue>> | undefined =>
+  error.ownPresentation()?.details ??
   requestErrorDetails(error) ??
   artifactStateErrorDetails(error) ??
   providerErrorDetails(error) ??
@@ -718,11 +567,12 @@ const errorDetails = (
 const requestErrorDetails = (
   error: AnalysisError,
 ): Readonly<Record<string, JsonValue>> | undefined => {
-  if (error instanceof AnalysisUnsupportedTargetError)
+  if (error instanceof AnalysisTargetFailureError)
     return {
       operation: error.operation,
       path: error.path,
-      reason: error.reason,
+      reason: error.failure.detail,
+      ...targetFailureDetails(error.failure),
     };
   if (error instanceof AnalysisResourceConstraintError)
     return {
@@ -730,6 +580,9 @@ const requestErrorDetails = (
       resource: error.resource,
       reason: error.reason,
       reported_limits: error.reportedLimits,
+      ...(error.requestSent === undefined
+        ? {}
+        : { request_sent: error.requestSent }),
     };
   if (error instanceof AnalysisArtifactChangedError)
     return {
@@ -737,6 +590,9 @@ const requestErrorDetails = (
       path: error.path,
       reason: error.reason,
       boundary: "stable-artifact-read",
+      ...(error.integrityCheck === undefined
+        ? {}
+        : { integrity_check: error.integrityCheck }),
     };
   if (error instanceof AnalysisAccessDeniedError)
     return {
@@ -786,7 +642,20 @@ const requestErrorDetails = (
         ? {}
         : { binding_mismatch: jsonValueSchema.parse(error.bindingMismatch) }),
     };
-  if (error instanceof EvidenceIntegrityError) return { reason: error.message };
+  if (error instanceof EvidenceIntegrityError)
+    return {
+      reason: error.message,
+      ...(error.side === undefined ? {} : { side: error.side }),
+      ...(error.issuePath === undefined
+        ? {}
+        : { issue_path: [...error.issuePath] }),
+      ...(error.constraint === undefined
+        ? {}
+        : { constraint: error.constraint }),
+      ...(error.remainingIssueCount === undefined
+        ? {}
+        : { remaining_issue_count: error.remainingIssueCount }),
+    };
   return undefined;
 };
 
@@ -794,17 +663,32 @@ const artifactStateErrorDetails = (
   error: AnalysisError,
 ): Readonly<Record<string, JsonValue>> | undefined => {
   if (error instanceof ArtifactOperationError && error.artifactDetails)
-    return projectArtifactIntegrityDetails(error.artifactDetails);
+    return {
+      ...projectArtifactIntegrityDetails(error.artifactDetails),
+      ...(error.integrityCheck === undefined
+        ? {}
+        : { integrity_check: error.integrityCheck }),
+    };
   if (error instanceof ArtifactOperationError)
     return {
       operation: error.operation,
       reason: error.reason,
+      ...(error.reason === "integrity" &&
+      integrityCheckMeansChanged(error.integrityCheck)
+        ? { failure_kind: "changed" }
+        : {}),
       ...(error.reason === "limit" ? { truncated: true } : {}),
       ...(error.detail === undefined ? {} : { detail: error.detail }),
       ...(error.boundary === undefined ? {} : { boundary: error.boundary }),
+      ...(error.integrityCheck === undefined
+        ? {}
+        : { integrity_check: error.integrityCheck }),
       ...(error.readerLimit === undefined
         ? {}
         : { reader_limit: { ...error.readerLimit } }),
+      ...(error.parserLimit === undefined
+        ? {}
+        : { reported_limits: reportedParseLimit(error.parserLimit) }),
       ...(error.admission === undefined
         ? {}
         : {
@@ -828,12 +712,21 @@ const artifactStateErrorDetails = (
       ...(error.constraint === undefined
         ? {}
         : { constraint: error.constraint }),
+      ...(error.facts.currentRevision === undefined
+        ? {}
+        : { current_revision: error.facts.currentRevision }),
+      ...(error.facts.existingUnknownId === undefined
+        ? {}
+        : { existing_unknown_id: error.facts.existingUnknownId }),
     };
   if (error instanceof EvidenceFileError)
     return {
       operation: error.operation,
       reason: error.reason,
       ...(error.reason === "path-limit" ? { boundary: "filesystem-path" } : {}),
+      ...(error.detectedKind === undefined
+        ? {}
+        : { detected_kind: error.detectedKind }),
       ...(error.systemCode === undefined
         ? {}
         : { system_code: error.systemCode }),
@@ -904,6 +797,9 @@ const providerErrorDetails = (
     return {
       operation: error.operation,
       reason: error.reason,
+      ...(error.reportedLimits === undefined
+        ? {}
+        : { reported_limits: error.reportedLimits }),
       ...(error.cleanupIncomplete
         ? {
             cleanup: "incomplete",
@@ -915,52 +811,6 @@ const providerErrorDetails = (
         : {}),
     };
   }
-  if (error instanceof HopperRemoteError)
-    return {
-      stage: "analysis",
-      provider_code: error.code,
-      diagnostic_type: error.diagnosticType,
-      ...(error.operation === undefined ? {} : { operation: error.operation }),
-      ...(error.requestId === undefined ? {} : { request_id: error.requestId }),
-    };
-  if (error instanceof HopperProcessError) {
-    const stage = error.stage;
-    return {
-      exit_code: error.exitCode,
-      stage,
-      provider_state: error.providerState,
-      retry_action: providerRetryAction(
-        error.providerState,
-        error.failureCode !== undefined || error.stage === "launch",
-      ),
-      ...(error.failureCode === undefined
-        ? {}
-        : { failure_code: error.failureCode }),
-      ...(error.operation === undefined ? {} : { operation: error.operation }),
-      ...(error.requestId === undefined ? {} : { request_id: error.requestId }),
-      ...(error.diagnostic === undefined
-        ? {}
-        : { diagnostics: { ...error.diagnostic } }),
-      ...(error.launcherFailure === undefined
-        ? {}
-        : { launcher: error.launcherFailure }),
-    };
-  }
-  if (error instanceof HopperStartError)
-    return {
-      stage: "launch",
-      provider_state: "unknown",
-      ...(error.launchRejection === undefined
-        ? {}
-        : { launch_rejection: { ...error.launchRejection } }),
-      retry_action: error.ownerRunId === undefined ? "retry" : "unknown",
-      ...(error.ownerRunId === undefined
-        ? {}
-        : { owner_run_id: error.ownerRunId }),
-      ...(error.launcherFailure === undefined
-        ? {}
-        : { launcher: error.launcherFailure }),
-    };
   return undefined;
 };
 
@@ -995,8 +845,6 @@ const lifecycleErrorDetails = (
             execution_failure: "cancelled",
           }),
     };
-  if (error instanceof HopperCancelledError)
-    return { operation: "hopper", cleanup: "complete" };
   if (error instanceof AnalysisTimeoutError)
     return {
       operation: error.operation,
@@ -1009,34 +857,13 @@ const lifecycleErrorDetails = (
             resources: [...error.cleanup.resources],
           }),
     };
-  if (error instanceof HopperTimeoutError)
-    return {
-      stage: error.operation === undefined ? "startup" : error.stage,
-      timeout_ms: error.timeoutMs,
-      ...(error.launcherOutcome === undefined
-        ? {}
-        : { launcher: error.launcherOutcome }),
-      provider_state: error.providerState,
-      retry_action: error.providerState === "busy" ? "wait" : "retry",
-      ...(error.operation === undefined ? {} : { operation: error.operation }),
-      ...(error.requestId === undefined ? {} : { request_id: error.requestId }),
-    };
-  if (error._tag === "ProcessCaptureError" && error.cleanupIncomplete)
-    return {
-      cleanup: "incomplete",
-      resources: [...error.cleanupResources],
-      ...(error.cleanupReport === undefined
-        ? {}
-        : { cleanup_report: jsonValueSchema.parse(error.cleanupReport) }),
-      ...(error.executionFailure === undefined
-        ? {}
-        : { execution_failure: error.executionFailure }),
-    };
   if (error._tag === "ProcessCaptureError") {
     const details = {
-      ...(error.userCategory === "cancelled"
-        ? { operation: "process_capture", cleanup: "complete" }
-        : {}),
+      ...(error.cleanupIncomplete
+        ? { cleanup: "incomplete", resources: [...error.cleanupResources] }
+        : error.userCategory === "cancelled"
+          ? { operation: "process_capture", cleanup: "complete" }
+          : {}),
       ...(error.cleanupReport === undefined
         ? {}
         : { cleanup_report: jsonValueSchema.parse(error.cleanupReport) }),
@@ -1066,10 +893,19 @@ const lifecycleErrorDetails = (
       ...(error.constraint === undefined
         ? {}
         : { constraint: error.constraint }),
+      ...(error.field === undefined ? {} : { field: error.field }),
       ...(error.infoPlist === undefined ? {} : { info_plist: error.infoPlist }),
       ...(error.probedPaths === undefined
         ? {}
         : { probed_paths: [...error.probedPaths] }),
+      ...(error.observedContent === undefined
+        ? {}
+        : {
+            file_bytes: error.observedContent.fileBytes,
+            leading_bytes: Buffer.from(
+              error.observedContent.leadingBytes,
+            ).toString("hex"),
+          }),
       ...(error.systemCode === undefined
         ? {}
         : { system_code: error.systemCode, boundary: "filesystem-read" }),
@@ -1077,51 +913,14 @@ const lifecycleErrorDetails = (
   return undefined;
 };
 
-const RETRYABLE_CODES: ReadonlySet<AnalysisErrorProjection["code"]> = new Set([
-  "artifact_changed",
-  "provider_timeout",
-  "cancelled",
-  "revision_conflict",
-  "provider_unavailable",
-]);
-
 export interface AnalysisErrorProjection extends Readonly<
   Record<string, JsonValue>
 > {
-  readonly code:
-    | "invalid_request"
-    | "access_denied"
-    | "artifact_changed"
-    | "unreadable_output"
-    | "capability_unavailable"
-    | "unsupported_target"
-    | "provider_unavailable"
-    | "provider_timeout"
-    | "resource_constraint"
-    | "cancelled"
-    | "artifact_integrity_mismatch"
-    | "artifact_operation_failed"
-    | "evidence_integrity_mismatch"
-    | "truncated"
-    | "process_capture_failed"
-    | "cleanup_incomplete"
-    | "revision_conflict"
-    | "configuration_invalid"
-    | "target_unavailable"
-    | "execution_failure";
-  readonly category:
-    | "invalid_input"
-    | "unsupported_provider"
-    | "unsupported_target"
-    | "integrity_mismatch"
-    | "truncated"
-    | "cancelled"
-    | "timeout"
-    | "resource_constraint"
-    | "unavailable"
-    | "execution_failure";
+  readonly code: AnalysisErrorProjectionTags["code"];
+  readonly category: AnalysisErrorProjectionTags["category"];
   readonly message: string;
   readonly retryable: boolean;
+  readonly retry_class?: AnalysisRetryClass;
   readonly remediation: Readonly<{
     action: string;
   }>;

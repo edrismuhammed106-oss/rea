@@ -1,6 +1,30 @@
 import { expect, it, vi } from "vitest";
 
-import { absoluteCallerPath } from "../../../src/filesystem/callerPath.js";
+import {
+  absoluteCallerPath,
+  isQualifiedCallerPath,
+} from "../../../src/filesystem/callerPath.js";
+
+it.each([
+  ["win32", "C:\\tools\\adb.exe", true],
+  ["win32", "c:/tools/adb.exe", true],
+  ["win32", "\\\\server\\share\\adb.exe", true],
+  ["win32", "//server/share/adb.exe", true],
+  ["win32", "\\\\?\\C:\\tools\\adb.exe", true],
+  ["win32", "//server//share/adb.exe", true],
+  ["win32", "\\tools\\adb.exe", false],
+  ["win32", "///tools/adb.exe", false],
+  ["win32", "\\\\\\tools\\adb.exe", false],
+  ["win32", "\\\\server", false],
+  ["win32", "/tools/adb.exe", false],
+  ["win32", "C:tools\\adb.exe", false],
+  ["win32", "tools\\adb.exe", false],
+  ["linux", "/opt/tools/adb", true],
+  ["linux", "tools/adb", false],
+  ["linux", "C:\\tools\\adb", false],
+] as const)("on %s treats %j as qualified: %s", (platform, path, qualified) => {
+  expect(isQualifiedCallerPath(path, platform)).toBe(qualified);
+});
 
 it("resolves absolute POSIX paths independently of an unavailable cwd", () => {
   const cwd = vi.spyOn(process, "cwd").mockImplementation(() => {
@@ -13,6 +37,28 @@ it("resolves absolute POSIX paths independently of an unavailable cwd", () => {
     expect(
       absoluteCallerPath("sample", { cwd: "/explicit", platform: "linux" }),
     ).toBe("/explicit/sample");
+  } finally {
+    cwd.mockRestore();
+  }
+});
+
+it("resolves qualified Windows paths independently of an unavailable cwd", () => {
+  const cwd = vi.spyOn(process, "cwd").mockImplementation(() => {
+    throw new Error("working directory was removed");
+  });
+  try {
+    expect(
+      absoluteCallerPath("C:\\tools\\adb.exe", { platform: "win32" }),
+    ).toBe("C:\\tools\\adb.exe");
+    expect(
+      absoluteCallerPath("\\\\server\\share\\adb.exe", { platform: "win32" }),
+    ).toBe("\\\\server\\share\\adb.exe");
+    expect(
+      absoluteCallerPath("\\tools\\adb.exe", {
+        cwd: "D:\\work",
+        platform: "win32",
+      }),
+    ).toBe("D:\\tools\\adb.exe");
   } finally {
     cwd.mockRestore();
   }
@@ -36,7 +82,6 @@ it("removes only POSIX spellings that cannot change the named file", () => {
   expect(absoluteCallerPath("/x/./y", posix)).toBe("/x/y");
   expect(absoluteCallerPath("sample", { ...posix, cwd: "/" })).toBe("/sample");
   expect(absoluteCallerPath("/", posix)).toBe("/");
-  // A trailing separator or `.` still requires a directory.
   expect(absoluteCallerPath("sample/", posix)).toBe("/work/sample/");
   expect(absoluteCallerPath("sample/.", posix)).toBe("/work/sample/");
   expect(absoluteCallerPath("a//b//", posix)).toBe("/work/a/b/");
@@ -83,4 +128,18 @@ it("keeps unselected Windows share paths lexical", () => {
       platform: "win32",
     }),
   ).toBe("C:\\CaseSensitive\\Different.js");
+});
+
+it("refuses POSIX resolution from a Windows working directory instead of recursing", () => {
+  const cwd = vi.spyOn(process, "cwd").mockReturnValue("C:\\work");
+  try {
+    expect(() => absoluteCallerPath("bin/uv", { platform: "linux" })).toThrow(
+      TypeError,
+    );
+    expect(() =>
+      absoluteCallerPath("bin/uv", { cwd: "relative", platform: "linux" }),
+    ).toThrow(TypeError);
+  } finally {
+    cwd.mockRestore();
+  }
 });

@@ -8,52 +8,45 @@ import type {
   DesktopBuildCommand,
   DesktopBuildFacts,
   DesktopBuildFactsInput,
-} from "../application/DesktopBuildDoctor.js";
-import { AnalysisCancelledError } from "../domain/analysisErrorCore.js";
+} from "../ports/DesktopBuildHost.js";
+import {
+  AnalysisCancelledError,
+  cancelledBy,
+  carriedReason,
+  isAborted,
+} from "../domain/analysisErrorCore.js";
 import { safeParseJson } from "../domain/safeJson.js";
+import { regularFileCancellation } from "../filesystem/OwnedRegularFile.js";
 import {
   readRegularFileText,
   RetainedRegularFileCleanupFailure,
-} from "../application/RegularFileRead.js";
+} from "../process/RegularFileRead.js";
 import { DESKTOP_EXPORT_FRAMEWORK_VERSION } from "../domain/desktop/appExport.js";
+import { PYTHON_BUILD_ARCHIVE_PROBE } from "../domain/desktop/appBuildArchive.js";
 import { PRODUCT_IDENTITY } from "../identity.js";
 import { execFileOutputFailure } from "../process/ExecFileOutput.js";
+import { describeSystemPs, resolveSystemPs } from "../process/systemPs.js";
 import { agentEnvInterpreter } from "./AgentEnvComputerHelper.js";
 import {
+  ArtifactFileCleanupFailure,
+  AnalysisCleanupLeaseGroup,
+  type AnalysisCleanupLease,
+} from "../resources/index.js";
+import { ProviderCleanupError } from "../domain/providerCleanupError.js";
+import {
   agentEnvReportedVersion,
-  BUILD_COMPUTER_SETTINGS,
   defaultBuildComputerArchive,
   programOnPath,
   resolveBuildComputerProgram,
   type BuildComputerSetting,
 } from "./BuildComputerEnvironment.js";
+import { BUILD_COMPUTER_SETTINGS } from "../domain/desktop/buildComputerSettings.js";
+import { errorMessage } from "../kernel/errorMessage.js";
+import { systemCodeFromError } from "../kernel/reportedSystemCode.js";
 
 const DEFAULT_DOCKER_ROOT = "/var/lib/docker";
 const CONFIG_BYTES = 1024 * 1024;
 
-const missingPath = (cause: unknown): boolean =>
-  cause instanceof Error && "code" in cause && cause.code === "ENOENT";
-
-/** Inspect the same tar compression formats as the build's Python extractor without extracting files. */
-const ARCHIVE_VERSION = String.raw`
-import json, pathlib, sys, tarfile
-roots, versions = set(), {}
-with tarfile.open(sys.argv[1], "r|*") as archive:
-    for entry in archive:
-        parts = pathlib.PurePosixPath(entry.name).parts
-        if len(parts) == 3 and parts[1:] == ("scripts", "rea.mjs") and (entry.isfile() or entry.issym()):
-            roots.add(parts[0])
-        elif len(parts) == 2 and parts[1] == "package.json" and entry.isfile() and entry.size <= 1048576:
-            stream = archive.extractfile(entry)
-            if stream is not None:
-                try:
-                    versions[parts[0]] = json.load(stream).get("version")
-                except (ValueError, UnicodeError, AttributeError):
-                    pass
-print(json.dumps({"version": versions.get(next(iter(roots))) if len(roots) == 1 else None}))
-`;
-
-/** Read what a desktop build needs from this host, changing nothing. */
 export const readDesktopBuildFacts = async (
   input: DesktopBuildFactsInput,
 ): Promise<DesktopBuildFacts> => {
@@ -85,7 +78,12 @@ export const readDesktopBuildFacts = async (
       ? agentEnvInterpreter(
           { ...input.environment, REA_AGENT_ENV_COMMAND: agentEnv.path },
           "desktop_build_doctor",
-        ).catch(() => "python3")
+          input.resources,
+        ).catch((cause: unknown) => {
+          if (cause instanceof ArtifactFileCleanupFailure)
+            throw runnerCleanupFailure(cause);
+          return "python3";
+        })
       : "python3",
   );
   const chosenCommand = (
@@ -134,7 +132,6 @@ export const readDesktopBuildFacts = async (
   };
 };
 
-/** Run a bounded command; undefined output with its stderr when it fails. */
 const attempt = async (
   input: DesktopBuildFactsInput,
   command: string,
@@ -154,12 +151,7 @@ const attempt = async (
     const stderr = failure?.stderr.trim() ?? "";
     return {
       ok: false,
-      reason:
-        stderr === ""
-          ? cause instanceof Error
-            ? cause.message
-            : String(cause)
-          : stderr,
+      reason: stderr === "" ? errorMessage(cause) : stderr,
     };
   }
 };
@@ -187,12 +179,16 @@ const settingCommand = async (
     : { status: "invalid", value };
 };
 
-/** procps `ps` accepts `-p`; busybox's does not. */
 const psFact = async (
   input: DesktopBuildFactsInput,
 ): Promise<DesktopBuildFacts["ps"]> => {
-  const ps = await programOnPath("ps", input.environment);
-  if (ps === undefined) return { found: false, detail: "No ps is on PATH." };
+  const selected = await resolveSystemPs(input.platform);
+  const ps =
+    selected.source === "system"
+      ? selected.command
+      : await programOnPath("ps", input.environment);
+  if (ps === undefined)
+    return { found: false, detail: `No ${describeSystemPs(selected)}.` };
   const probe = await attempt(input, ps, [
     "-o",
     "pid=",
@@ -229,7 +225,6 @@ const dockerDaemon = async (
   };
 };
 
-/** Free space on the filesystem that holds `path`, or its nearest existing parent. */
 const freeSpace = async (path: string): Promise<DesktopBuildFacts["disk"]> => {
   let candidate = path;
   for (;;) {
@@ -238,10 +233,10 @@ const freeSpace = async (path: string): Promise<DesktopBuildFacts["disk"]> => {
       return { path: candidate, freeBytes: fs.bavail * fs.bsize };
     } catch (cause: unknown) {
       const parent = dirname(candidate);
-      if (parent === candidate || !missingPath(cause))
+      if (parent === candidate || systemCodeFromError(cause) !== "ENOENT")
         return {
           path,
-          error: cause instanceof Error ? cause.message : String(cause),
+          error: errorMessage(cause),
         };
       candidate = parent;
     }
@@ -256,7 +251,11 @@ const agentEnvVersion = async (
   return reported.ok ? agentEnvReportedVersion(reported.stdout) : undefined;
 };
 
-/** The setup-packed archive is named by its version; another is read for its package version. */
+const archiveObservationSchema = z.object({
+  version: z.string().nullable(),
+  problem: z.string().nullable(),
+});
+
 const archiveFact = async (
   input: DesktopBuildFactsInput,
   pythonForArchive: () => Promise<string | undefined>,
@@ -272,16 +271,15 @@ const archiveFact = async (
     if (!(await stat(path)).isFile())
       return { path, source, status: "missing" };
   } catch (cause: unknown) {
-    return missingPath(cause)
+    return systemCodeFromError(cause) === "ENOENT"
       ? { path, source, status: "missing" }
       : {
           path,
           source,
           status: "unknown",
-          detail: `REA could not inspect ${path}: ${cause instanceof Error ? cause.message : String(cause)}`,
+          detail: `REA could not inspect ${path}: ${errorMessage(cause)}`,
         };
   }
-  if (source === "cache") return { path, source, status: "current" };
   const python = await pythonForArchive();
   if (python === undefined)
     return {
@@ -293,7 +291,7 @@ const archiveFact = async (
   const packed = await attempt(input, python, [
     "-I",
     "-c",
-    ARCHIVE_VERSION,
+    PYTHON_BUILD_ARCHIVE_PROBE,
     path,
   ]);
   if (!packed.ok)
@@ -303,15 +301,24 @@ const archiveFact = async (
       status: "unknown",
       detail: `REA could not inspect ${path}: ${packed.reason}`,
     };
-  let version: unknown;
-  try {
-    version = (JSON.parse(packed.stdout) as { version?: unknown }).version;
-  } catch {
-    version = undefined;
+  const parsed = safeParseJson(packed.stdout);
+  const observation = parsed.ok
+    ? archiveObservationSchema.safeParse(parsed.value)
+    : undefined;
+  if (observation?.success === true && observation.data.problem !== null) {
+    const { version, problem } = observation.data;
+    return {
+      path,
+      source,
+      status: "invalid",
+      detail: `${version === null ? path : `${path} declares REA ${version}`}. ${problem}`,
+    };
   }
+  const version =
+    observation?.success === true ? observation.data.version : null;
   return version === PRODUCT_IDENTITY.packageVersion
     ? { path, source, status: "current" }
-    : typeof version !== "string"
+    : version === null
       ? {
           path,
           source,
@@ -322,11 +329,10 @@ const archiveFact = async (
           path,
           source,
           status: "stale",
-          detail: `${path} holds REA ${typeof version === "string" ? version : "of an unknown version"}; this is REA ${PRODUCT_IDENTITY.packageVersion}.`,
+          detail: `${path} holds REA ${version}; this is REA ${PRODUCT_IDENTITY.packageVersion}.`,
         };
 };
 
-/** Setting names each considered registration records; values stay in its file. */
 const registrationFacts = async (
   input: DesktopBuildFactsInput,
   selectedSettings: Partial<Record<BuildComputerSetting, string>>,
@@ -353,7 +359,7 @@ const registrationFacts = async (
   );
   const registered = statuses.filter(({ command }) => command.length > 0);
   const considered = selected ?? registered.map(({ client }) => client);
-  return Promise.all(
+  const outcomes = await Promise.allSettled(
     considered.map(async (client) => {
       const status = registered.find((entry) => entry.client === client);
       const values = status === undefined ? undefined : recorded.get(client);
@@ -426,7 +432,12 @@ const registrationFacts = async (
                 : agentEnvInterpreter(
                     { ...environment, REA_AGENT_ENV_COMMAND: effectiveRunner },
                     "desktop_build_doctor",
-                  ).catch(() => undefined),
+                    input.resources,
+                  ).catch((cause: unknown) => {
+                    if (cause instanceof ArtifactFileCleanupFailure)
+                      throw runnerCleanupFailure(cause);
+                    return undefined;
+                  }),
           );
           if (archive.status === "unknown") unchecked.push(name);
           else if (archive.status !== "current") compared.push(name);
@@ -443,14 +454,18 @@ const registrationFacts = async (
       };
     }),
   );
+  const failure = outcomes.find((outcome) => outcome.status === "rejected");
+  if (failure !== undefined) throw failure.reason;
+  return outcomes.flatMap((outcome) =>
+    outcome.status === "fulfilled" ? [outcome.value] : [],
+  );
 };
 
 const solveEndpoint = async (
   input: DesktopBuildFactsInput,
   runner: DesktopBuildCommand,
 ): Promise<string | null | undefined> => {
-  if (input.signal.aborted)
-    throw new AnalysisCancelledError("doctor", { cause: input.signal.reason });
+  if (isAborted(input.signal)) throw cancelledBy("doctor", input.signal);
   if (runner.status !== "found") return null;
   const discovery = await attempt(input, runner.path, [
     "config",
@@ -510,20 +525,41 @@ const solveEndpoint = async (
     : (selected ?? "agentenv model configuration");
 };
 
+const doctorFileCleanupFailure = (
+  lease: AnalysisCleanupLease,
+  resources: readonly string[],
+  reason: string,
+  cause: unknown,
+  cleanupPrimary?: AnalysisCancelledError,
+): ProviderCleanupError => {
+  const failure = new ProviderCleanupError(
+    "rea",
+    resources,
+    { reason },
+    { operation: "doctor", cause, cleanupPrimary },
+  );
+  new AnalysisCleanupLeaseGroup(failure, [lease]);
+  return failure;
+};
+
+const runnerCleanupFailure = (
+  cause: ArtifactFileCleanupFailure,
+): ProviderCleanupError =>
+  doctorFileCleanupFailure(
+    cause.cleanupLease,
+    cause.cleanup?.resources ?? cause.cleanupLease.cleanupResources ?? [],
+    cause.cleanup?.reason ?? cause.message,
+    cause,
+  );
+
 const canReadModelConfig = async (
   path: string,
   input: DesktopBuildFactsInput,
 ): Promise<boolean> => {
   try {
-    if (input.signal.aborted)
-      throw new AnalysisCancelledError("doctor", {
-        cause: input.signal.reason,
-      });
+    if (isAborted(input.signal)) throw cancelledBy("doctor", input.signal);
     const candidate = await stat(path);
-    if (input.signal.aborted)
-      throw new AnalysisCancelledError("doctor", {
-        cause: input.signal.reason,
-      });
+    if (isAborted(input.signal)) throw cancelledBy("doctor", input.signal);
     if (!candidate.isFile() || candidate.size > CONFIG_BYTES) return false;
     await readRegularFileText(path, {
       signal: input.signal,
@@ -532,24 +568,29 @@ const canReadModelConfig = async (
           throw new Error("Configuration exceeds the read limit");
       },
       cancellationFailure: (reason) =>
-        new AnalysisCancelledError("doctor", { cause: reason }),
+        cancelledBy("doctor", carriedReason(reason)),
     });
     return true;
   } catch (cause: unknown) {
     if (cause instanceof RetainedRegularFileCleanupFailure) {
       input.resources.retain(cause.cleanupOwner);
-      throw cause;
+      const cancellation = regularFileCancellation(cause);
+      throw doctorFileCleanupFailure(
+        cause.cleanupLease,
+        [cause.path],
+        cause.message,
+        cause,
+        cancellation === undefined
+          ? undefined
+          : cancelledBy("doctor", carriedReason(cancellation.reason)),
+      );
     }
     if (cause instanceof AnalysisCancelledError) throw cause;
-    if (input.signal.aborted)
-      throw new AnalysisCancelledError("doctor", {
-        cause: input.signal.reason,
-      });
+    if (isAborted(input.signal)) throw cancelledBy("doctor", input.signal);
     return false;
   }
 };
 
-/** Sandboxes agentenv runs as `agent-<id>`, and those it labels with their id. */
 const leftoverContainers = async (
   input: DesktopBuildFactsInput,
   docker: string,

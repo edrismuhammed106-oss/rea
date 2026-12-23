@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import type { CallToolResult } from "@modelcontextprotocol/server";
 import { afterAll, expect, it, onTestFinished } from "vitest";
+import { phaseGate } from "../../support/lifecycleHarness.js";
 
 import { AnalysisProviderRegistry } from "../../../src/application/binary/AnalysisProviderRegistry.js";
 import { composeBinarySession } from "../../../src/application/binary/BinarySessionComposition.js";
@@ -25,7 +26,6 @@ import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 const schemaValidation = createMcpSchemaValidation();
 afterAll(() => schemaValidation.clear());
 
-/** Read final capability discovery through the production MCP composition. */
 const discoverTools = async (environment: NodeJS.ProcessEnv) => {
   const { client, close } = await createApplicationMcpHarness({
     serverOptions: { environment },
@@ -52,14 +52,11 @@ const discoverTools = async (environment: NodeJS.ProcessEnv) => {
 };
 
 it("names the JEB discovery deadline setting instead of repeating the expired deadline", async () => {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const toolListing = phaseGate();
   const fixture = await startJebMcpFixture(
     () => null,
     async () => {
-      await gate;
+      await toolListing.hold();
       return { tools: [] };
     },
   );
@@ -84,7 +81,7 @@ it("names the JEB discovery deadline setting instead of repeating the expired de
     );
     expect(entry?.remediation).not.toContain("deadlineExpired");
   } finally {
-    release();
+    toolListing.release();
     await fixture.close();
   }
 });
@@ -128,8 +125,6 @@ it.skipIf(process.platform === "win32").each([
           available: false,
           remediation: expect.stringMatching(repair),
         });
-        // Independent of wording: the repair names the setting and matches
-        // the observed failure, not the other outcome's repair.
         expect(entry?.remediation).toContain(setting);
         expect(/execute permission/u.test(entry?.remediation ?? "")).toBe(
           selection === "non-executable",
@@ -149,7 +144,6 @@ it("returns an unready IDA registration's repair from an explicit open_binary se
   const ida = new IdaProvider(config.value, {}, () => {
     throw new Error("Selection must not connect to IDA");
   });
-  // The readiness owner is the oracle for the repair the caller receives.
   const owner = await ida.inspectAvailability();
   if (owner.status !== "unavailable")
     throw new Error("A missing registration must be unavailable");
@@ -158,7 +152,10 @@ it("returns an unready IDA registration's repair from an explicit open_binary se
     { kind: "session", session },
     { logger: silentLogger },
   );
-  const client = new Client({ name: "selection-remediation", version: "1" });
+  const client = new Client(
+    { name: "selection-remediation", version: "1" },
+    { jsonSchemaValidator: createMcpSchemaValidation() },
+  );
   const [clientTransport, serverTransport] =
     InMemoryTransport.createLinkedPair();
   onTestFinished(async () => {

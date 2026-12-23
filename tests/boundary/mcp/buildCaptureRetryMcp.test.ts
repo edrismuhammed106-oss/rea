@@ -3,11 +3,14 @@ import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import type { Client } from "@modelcontextprotocol/client";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 
 import { seedEndCapture } from "../../../src/application/desktop/desktopCapture.fixture.js";
 import { toolContract } from "../../../src/contracts/toolContracts.js";
-import type { DesktopApplicationCapture } from "../../../src/domain/desktop/desktopCapture.js";
+import {
+  captureProgressEvent,
+  type DesktopApplicationCapture,
+} from "../../../src/domain/desktop/desktopCapture.js";
 import {
   VARICAD_URL,
   varicadPackage,
@@ -17,15 +20,16 @@ import {
   BUILD_TASK,
   buildCaptureFakes as fakes,
 } from "../../fixtures/buildCaptureFakes.js";
-import { callOk, startBuildComputer } from "../../fixtures/buildComputerMcp.js";
+import { startBuildComputer } from "../../fixtures/buildComputerMcp.js";
+import { callOk } from "../../support/mcp/toolResult.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { cancelDuringCommit } from "../../fixtures/outputTreeCommit.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { waitFor } from "../../support/testWait.js";
 
 const call = (client: Client, name: string, args: Record<string, unknown>) =>
   client.callTool({ name, arguments: args });
 
-/** Start a capture on the computer and mark seed and end. */
 const captureSeedAndEnd = async (client: Client, id: string) => {
   await callOk(client, "start_build_capture", { computer_id: id });
   for (const name of ["seed", "end"])
@@ -44,18 +48,15 @@ it("stops a capture whose start reply was lost, and retries that stop before sta
     dropReplies: ["start", "stop", "stop"],
   });
   const id = await startBuildComputer(client, BUILD_REQUEST);
-  // The capture started in the computer, but REA never heard so.
   const lost = parseMcpToolError(
     await call(client, "start_build_capture", { computer_id: id }),
   );
   expect(lost.error.code).not.toBe("invalid_request");
-  // Its stop ran too, unheard; REA keeps the capture until a stop is confirmed.
   const unconfirmed = parseMcpToolError(
     await call(client, "start_build_capture", { computer_id: id }),
   );
   expect(unconfirmed.error.message).toContain("captures/1");
   expect(await captureCalls(rea)).toHaveLength(1);
-  // The third stop is heard: the first capture is released, and a new one starts.
   const started = await callOk(client, "start_build_capture", {
     computer_id: id,
   });
@@ -67,30 +68,61 @@ it("stops a capture whose start reply was lost, and retries that stop before sta
   await callOk(client, "stop_build_capture", { computer_id: id });
 });
 
-it("returns a checkpoint taken in the computer when its reply was lost and the name is asked again", async () => {
-  const { client } = await fakes({ dropReplies: ["mark"] });
+it("recovers the original checkpoint acknowledgement after the caller cancels its screenshot", async () => {
+  const { rea, computer, client } = await fakes({
+    screenshotDelaysMs: [0, 0, 60_000],
+  });
   const id = await startBuildComputer(client, BUILD_REQUEST);
   await callOk(client, "start_build_capture", { computer_id: id });
-  const mark = (name: string) =>
-    call(client, "mark_build_checkpoint", { computer_id: id, name });
-  expect(parseMcpToolError(await mark("seed")).error.code).not.toBe(
-    "invalid_request",
-  );
-  const retried = await mark("seed");
-  expect(retried.isError, JSON.stringify(retried)).not.toBe(true);
-  expect(retried.structuredContent).toMatchObject({
-    checkpoint: { name: "seed", at_ms: 1000, changes: 1 },
-  });
-  await callOk(client, "mark_build_checkpoint", {
-    computer_id: id,
-    name: "end",
-  });
-  const stopped = await callOk(client, "stop_build_capture", {
-    computer_id: id,
-  });
-  expect(stopped.structuredContent).toMatchObject({
-    draft: { seed_checkpoint: "seed", end_checkpoint: "end" },
-  });
+  const request = {
+    name: "mark_build_checkpoint",
+    arguments: { computer_id: id, name: "seed" },
+  };
+  const controller = new AbortController();
+  const screenshots = () =>
+    computer.calls.filter(
+      ({ name, arguments: args }) =>
+        name === "computer_screenshot" && args.format === "jpeg",
+    ).length;
+  try {
+    const marking = client.callTool(request, { signal: controller.signal });
+    try {
+      await waitFor(() => expect(screenshots()).toBe(1));
+    } finally {
+      controller.abort();
+      await expect(marking).rejects.toMatchObject({
+        code: "REQUEST_TIMEOUT",
+        message: expect.stringContaining("AbortError"),
+      });
+    }
+    const recovered = toolContract("mark_build_checkpoint").outputSchema.parse(
+      (await callOk(client, request.name, request.arguments)).structuredContent,
+    );
+    expect(recovered.checkpoint).toMatchObject({
+      name: "seed",
+      at_ms: 1000,
+      changes: 1,
+      retained_files: 1,
+      retained_bytes: 5,
+    });
+    expect(screenshots()).toBe(1);
+    expect(parseMcpToolError(await client.callTool(request)).error.code).toBe(
+      "invalid_request",
+    );
+
+    const progress = await readFile(
+      join(rea.home, ".rea-build/captures/1/progress.log"),
+      "utf8",
+    );
+    const seeds = progress
+      .split("\n")
+      .filter((line) => line.startsWith('{"rea_progress"'))
+      .map(captureProgressEvent)
+      .filter((event) => event?.kind === "checkpoint" && event.name === "seed");
+    expect(seeds).toEqual([{ kind: "checkpoint", ...recovered.checkpoint }]);
+  } finally {
+    await call(client, "stop_build_capture", { computer_id: id });
+  }
 });
 
 it("finishes a stop whose draft reply was lost when stop is asked again, and repeats its result", async () => {
@@ -201,14 +233,17 @@ it("releases a capture whose start was cancelled after launch, so another start 
     { name: "start_build_capture", arguments: { computer_id: id } },
     { signal: controller.signal },
   );
-  await vi.waitFor(() => expect(screenshots()).toBe(2), { timeout: 30_000 });
+  await waitFor(() => expect(screenshots()).toBe(2));
   controller.abort();
-  await expect(started).rejects.toThrow();
+  await expect(started).rejects.toMatchObject({
+    code: "REQUEST_TIMEOUT",
+    message: expect.stringContaining("AbortError"),
+  });
   const again = await callOk(client, "start_build_capture", {
     computer_id: id,
   });
   expect(again.structuredContent).toMatchObject({ package_lists: 1 });
-}, 60_000);
+});
 
 it("stops a detached capture when the computer closes", async () => {
   const { rea, client, computer } = await fakes();
@@ -225,20 +260,19 @@ it("stops a detached capture when the computer closes", async () => {
   expect(running().length).toBeGreaterThan(0);
   await computer.close();
   expect(running()).toEqual([]);
-}, 60_000);
+});
 
 it("cancels a capture's start when the computer closes while it waits for the opened app's screenshot", async () => {
-  // The start's own screenshot answers at once; the capture's waits until its request is cancelled.
   const { computer, client } = await fakes({ screenshotDelaysMs: [0, 60_000] });
   const id = await startBuildComputer(client, BUILD_REQUEST);
   const screenshots = () =>
     computer.calls.filter(({ name }) => name === "computer_screenshot").length;
   expect(screenshots()).toBe(1);
   const started = call(client, "start_build_capture", { computer_id: id });
-  await vi.waitFor(() => expect(screenshots()).toBe(2), { timeout: 30_000 });
+  await waitFor(() => expect(screenshots()).toBe(2));
   await callOk(client, "close_build_computer", { computer_id: id });
   expect(parseMcpToolError(await started).error.code).toBe("cancelled");
-}, 60_000);
+});
 
 it("reports cancellation and the published bundle when the computer closes during commit", async () => {
   const { client } = await fakes();
@@ -265,9 +299,8 @@ it("reports cancellation and the published bundle when the computer closes durin
   });
   expect((await readdir(directory)).length).toBeGreaterThan(0);
   await closed;
-}, 60_000);
+});
 
-/** Capture and export an app the request installs with `install`; the start's result, the bundle's folder and the stand-in's argv for a command. */
 const captureRequest = async (
   { rea, client }: Awaited<ReturnType<typeof fakes>>,
   install: Record<string, unknown>,
@@ -307,7 +340,6 @@ const captureRequest = async (
   return { started, exported, directory, argv };
 };
 
-/** Capture and export an app the request installs from a .deb at `url` after `dependencies`; the stand-in's export argv. */
 const captureDebRequest = async (
   fakeSet: Awaited<ReturnType<typeof fakes>>,
   url: string,
@@ -331,7 +363,6 @@ const captureDebRequest = async (
   };
 };
 
-/** The values given to each `--extra-package` in an argv, in order. */
 const extraPackageFlags = (argv: readonly string[]) =>
   argv.flatMap((value, index) =>
     value === "--extra-package" ? [argv[index + 1]] : [],
@@ -352,8 +383,6 @@ it("exports an app from its .deb file, at the request's URL, when no apt source 
 });
 
 it("exports an app from apt, without the .deb's URL, when an apt source offers the captured version too, keeping its dependencies beside it", async () => {
-  // The capture found notes in noble/universe, so the export installs it by
-  // name; as MyPaint's, its request named librsvg2-common, which GTK only recommends.
   const { started, exported, directory, exportArgv } = await captureDebRequest(
     await fakes({ install: { extraPackages: ["librsvg2-common"] } }),
     "https://downloads.example.com/notes_1.0_amd64.deb",
@@ -473,7 +502,6 @@ it("passes an AppImage request's download to the export in a file, whose bundle 
 it("brings back a bundle whose file list outgrows a command's 1 MiB of output", async () => {
   const fakeSet = await fakes();
   const { outputs, client } = fakeSet;
-  // 1,500 files whose list, about 1.15 MB with their long paths, is more than the 1 MiB exec answers with.
   const long = (letter: string) => letter.repeat(200);
   const extra = join(outputs.bundle, "seed", long("a"), long("b"));
   await mkdir(extra, { recursive: true });
@@ -496,4 +524,4 @@ it("brings back a bundle whose file list outgrows a command's 1 MiB of output", 
   expect(
     await readdir(join(directory, "seed", long("a"), long("b"))),
   ).toHaveLength(1500);
-}, 120_000);
+});

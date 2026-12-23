@@ -14,6 +14,7 @@ import { createServer } from "../../../src/server/createServer.js";
 import { createTestBinarySession } from "../../fixtures/binarySession.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { itWithCaptureCapability } from "./processCaptureCapability.js";
+import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
 
 const exec = promisify(execFile);
 const capture = async (
@@ -41,7 +42,10 @@ const capture = async (
     throw new Error("Capture must not launch a binary provider");
   });
   const server = createServer({ kind: "session", session });
-  const client = new Client({ name: "truncation-coverage", version: "1" });
+  const client = new Client(
+    { name: "truncation-coverage", version: "1" },
+    { jsonSchemaValidator: createMcpSchemaValidation() },
+  );
   onTestFinished(async () => {
     await client.close();
     await server.close();
@@ -66,8 +70,6 @@ itWithCaptureCapability.each(["cli", "mcp"] as const)(
   "localizes rendered-state expansion exhaustion through %s",
   async (adapter) => {
     const root = await createTestTempDirectory("rea-rendered-budget-");
-    // CSI REP expands a small raw burst into a full screen, so rendered
-    // exhaustion does not depend on how the PTY batches output chunks.
     const output = "x\u001b[79b".repeat(24);
     const result = await capture(adapter, {
       executable: process.execPath,
@@ -137,8 +139,6 @@ itWithCaptureCapability.each(["cli", "mcp"] as const)(
           [name]: { ...details[name], ...change },
         },
       }).success;
-    // Byte totals must match the retained frames, and with no omitted frame
-    // nothing observed can be missing from retention.
     expect(withTerminal("raw_terminal", { retained_bytes: 0 })).toBe(false);
     expect(
       withTerminal("raw_terminal", {
@@ -192,8 +192,6 @@ itWithCaptureCapability.each(["cli", "mcp"] as const)(
     expect(details.filesystem_after.enumeration_reasons).toContain(
       "files_limit",
     );
-    // The truncated subset follows filesystem enumeration order. The large
-    // file may be retained without a digest, or not enumerated at all.
     const largeFile = result.files_after.find(
       ({ path }) => path === "root_0:b.txt",
     );
@@ -274,8 +272,6 @@ itWithCaptureCapability.each(["cli", "mcp"] as const)(
       ],
       limits: { processes: 1 },
     });
-    // Sampling diagnostics are independent of retention exhaustion. The capture
-    // parser above validates their count/reason consistency on this live host.
     expect(result.truncation_details?.process).toMatchObject({
       sample_limit: 1,
       sampling_partial: true,

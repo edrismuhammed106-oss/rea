@@ -3,8 +3,17 @@ import { z } from "zod";
 import type { JsonValue } from "../jsonValue.js";
 import { gunzip, isGzip } from "./gzipDocument.js";
 import { decodeStateText, jsonStringChunks } from "./stateFormats.js";
+import {
+  explicitTextSpellings,
+  explicitUtf16Spellings,
+  lowercasePercentEscapes,
+} from "../explicitSensitiveValues.js";
 
-/** A secret's handle: the name of one file in the build host's secrets folder. */
+const UTF16LE_FATAL = new TextDecoder("utf-16le", { fatal: true });
+const UTF16BE_FATAL = new TextDecoder("utf-16be", { fatal: true });
+const UTF16LE_ESCAPE_MARKER = Buffer.from([0x5c, 0, 0x75, 0]);
+const UTF16BE_ESCAPE_MARKER = Buffer.from([0, 0x5c, 0, 0x75]);
+
 export const buildSecretHandleSchema = z
   .string()
   .regex(/^[a-z0-9][a-z0-9._\-]{0,62}$/u)
@@ -12,29 +21,21 @@ export const buildSecretHandleSchema = z
     "The handle of a secret: the name of a file the person wrote in REA's build-secrets folder. Lowercase letters, digits, dot, dash and underscore.",
   );
 
-/** The fewest characters a secret holds, so a scan can tell it from ordinary text. */
 const MIN_SECRET_CHARACTERS = 8;
-/** The most characters one secret holds, as one typed field takes. */
 export const MAX_SECRET_CHARACTERS = 1024;
-/** The most characters a setting's secret holds: a withheld file's bytes in base64. */
 export const MAX_SETTING_CHARACTERS = 64 * 1024;
-/** How much of a gzip file the scan decompresses to search inside it. */
 export const MAX_GUNZIPPED_BYTES = 64 * 1024 * 1024;
 
-/** A secret the build host knows: its handle and the value it names. */
 export interface KnownSecret {
   readonly handle: string;
   readonly value: string;
 }
 
-/** What a result shows in place of a secret's value. */
 const secretPlaceholder = (handle: string): string => `<secret:${handle}>`;
 
-/** Whether a scan looks for a value: one too short to tell from ordinary text, as a tiny withheld file's, it never looks for. */
 export const isScannableSecret = (value: string): boolean =>
   [...value].length >= MIN_SECRET_CHARACTERS;
 
-/** Why a secret file's text cannot be used as a secret of `minCharacters` to `maxCharacters`, or undefined when it can. */
 export const secretValueRefusal = (
   value: string,
   maxCharacters = MAX_SECRET_CHARACTERS,
@@ -50,30 +51,12 @@ export const secretValueRefusal = (
   return undefined;
 };
 
-/** The characters of the base64 encoding of `bytes` that depend on them alone, when they start `offset` bytes into a longer encoding. */
-const base64Stable = (bytes: Buffer, offset: number): string => {
-  const encoded = Buffer.concat([Buffer.alloc(offset), bytes]).toString(
-    "base64",
-  );
-  return encoded.slice(
-    Math.ceil((8 * offset) / 6),
-    Math.floor((8 * (offset + bytes.length)) / 6),
-  );
-};
-
-const jsonEscaped = (text: string) => JSON.stringify(text).slice(1, -1);
+const jsonEscaped = (text: string): string =>
+  explicitTextSpellings(text, ["json-escaped"])[0] ?? text;
 const xmlEscaped = (text: string) =>
   text.replaceAll("&", "&amp;").replaceAll("<", "&lt;");
 
-/** The value's spellings as text: as it is, escaped in XML and in JSON once or twice, in hex, in base64 at each alignment and in URL and form encoding. */
 const textSpellings = (value: string): readonly string[] => {
-  const bytes = Buffer.from(value, "utf8");
-  const hex = bytes.toString("hex");
-  const base64 = [0, 1, 2].map((offset) => base64Stable(bytes, offset));
-  const url = encodeURIComponent(value);
-  const form = new URLSearchParams([["value", value]])
-    .toString()
-    .slice("value=".length);
   const escapedXml = xmlEscaped(value);
   const xml = [
     value,
@@ -82,40 +65,33 @@ const textSpellings = (value: string): readonly string[] => {
       text.replaceAll('"', "&quot;"),
     ]),
   ];
+  const percent = explicitTextSpellings(value, [
+    "uri-component",
+    "uri-plus-space",
+    "form",
+  ]);
   return [
     ...new Set([
       ...xml,
       ...xml.map(jsonEscaped),
       ...xml.map((text) => jsonEscaped(jsonEscaped(text))),
-      hex,
-      hex.toUpperCase(),
-      ...base64,
-      ...base64.map((text) => text.replaceAll("+", "-").replaceAll("/", "_")),
-      url,
-      url.replaceAll("%20", "+"),
-      url.replace(/%[0-9A-F]{2}/gu, (escape) => escape.toLowerCase()),
-      form,
-      form.replace(/%[0-9A-F]{2}/gu, (escape) => escape.toLowerCase()),
+      ...explicitTextSpellings(value, ["hex", "base64"]),
+      ...percent,
+      ...percent.map(lowercasePercentEscapes),
     ]),
   ];
 };
 
-/** The byte spellings a scan looks for: each text spelling in UTF-8, and the value in UTF-16 of either byte order. */
-const byteSpellings = (value: string): readonly Buffer[] => {
-  const utf16 = Buffer.from(value, "utf16le");
-  return [
-    ...textSpellings(value).map((text) => Buffer.from(text, "utf8")),
-    utf16,
-    Buffer.from(utf16).swap16(),
-  ];
-};
+const byteSpellings = (value: string): readonly Buffer[] => [
+  ...textSpellings(value).map((text) => Buffer.from(text, "utf8")),
+  ...explicitUtf16Spellings(value),
+];
 
 const holds = (bytes: Uint8Array, spellings: readonly Buffer[]): boolean => {
   const haystack = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length);
   return spellings.some((spelling) => haystack.includes(spelling));
 };
 
-/** Search decoded JSON strings, including Unicode escapes, without retaining whole string values. */
 const jsonEscapedSecrets = (
   bytes: Uint8Array,
   secrets: readonly KnownSecret[],
@@ -134,14 +110,14 @@ const jsonEscapedSecrets = (
         if (at % 2 === 0) return true;
       return false;
     };
-    const encoding = hasAligned(Buffer.from([0x5c, 0, 0x75, 0]))
-      ? "utf-16le"
-      : hasAligned(Buffer.from([0, 0x5c, 0, 0x75]))
-        ? "utf-16be"
+    const decoder = hasAligned(UTF16LE_ESCAPE_MARKER)
+      ? UTF16LE_FATAL
+      : hasAligned(UTF16BE_ESCAPE_MARKER)
+        ? UTF16BE_FATAL
         : undefined;
-    if (encoding !== undefined) {
+    if (decoder !== undefined) {
       try {
-        text = new TextDecoder(encoding, { fatal: true }).decode(bytes);
+        text = decoder.decode(bytes);
       } catch {
         return found;
       }
@@ -197,14 +173,11 @@ const jsonEscapedSecrets = (
   return found;
 };
 
-/** What a scan reads inside a gzip file: its document, or why it has none; undefined for bytes that are not gzip. */
 export type GzipInside = ReturnType<typeof gunzip> | undefined;
 
-/** A gzip file decompressed once, as far as a scan reads, for each check of it to share. */
 export const gzipInside = (bytes: Uint8Array): GzipInside =>
   isGzip(bytes) ? gunzip(bytes, MAX_GUNZIPPED_BYTES) : undefined;
 
-/** The handles of the secrets `bytes` hold in any spelling, also inside a gzip file; `inner`, when given, is `gzipInside(bytes)`. */
 export const secretsIn = (
   bytes: Uint8Array,
   secrets: readonly KnownSecret[],
@@ -227,45 +200,52 @@ export const secretsIn = (
   });
 };
 
-/** Whether bytes are a gzip file that expands past what a scan decompresses, so no scan can tell what it holds inside. */
 export const isUncheckedGzip = (
   bytes: Uint8Array,
   inner: GzipInside = gzipInside(bytes),
 ): boolean => inner?.ok === false && inner.error === "too_large";
 
-/** Replace complete spellings of explicitly known secrets, longest first. */
-export const redactSecrets = (
-  text: string,
+const secretSpellings = (
   secrets: readonly KnownSecret[],
-): string => {
-  const spellings = secrets
+): readonly { readonly handle: string; readonly spelling: string }[] =>
+  secrets
     .filter(({ value }) => isScannableSecret(value))
     .flatMap(({ handle, value }) =>
       textSpellings(value).map((spelling) => ({ handle, spelling })),
     )
     .sort((left, right) => right.spelling.length - left.spelling.length);
-  return spellings.reduce(
+
+const applySecretSpellings = (
+  text: string,
+  spellings: readonly { readonly handle: string; readonly spelling: string }[],
+): string =>
+  spellings.reduce(
     (redacted, { handle, spelling }) =>
       redacted.replaceAll(spelling, secretPlaceholder(handle)),
     text,
   );
-};
 
-/** A JSON value with every string in it, member names included, redacted. */
+export const redactSecrets = (
+  text: string,
+  secrets: readonly KnownSecret[],
+): string => applySecretSpellings(text, secretSpellings(secrets));
+
 export const redactSecretsInJson = (
   value: JsonValue,
   secrets: readonly KnownSecret[],
 ): JsonValue => {
-  if (!secrets.some(({ value: secret }) => isScannableSecret(secret)))
-    return value;
-  if (typeof value === "string") return redactSecrets(value, secrets);
-  if (Array.isArray(value))
-    return value.map((item) => redactSecretsInJson(item, secrets));
-  if (value === null || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.entries(value).map(([name, item]) => [
-      redactSecrets(name, secrets),
-      redactSecretsInJson(item, secrets),
-    ]),
-  );
+  const spellings = secretSpellings(secrets);
+  if (spellings.length === 0) return value;
+  const redact = (item: JsonValue): JsonValue => {
+    if (typeof item === "string") return applySecretSpellings(item, spellings);
+    if (Array.isArray(item)) return item.map(redact);
+    if (item === null || typeof item !== "object") return item;
+    return Object.fromEntries(
+      Object.entries(item).map(([name, member]) => [
+        applySecretSpellings(name, spellings),
+        redact(member),
+      ]),
+    );
+  };
+  return redact(value);
 };

@@ -1,8 +1,8 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { CallToolResult } from "@modelcontextprotocol/server";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 
 import type {
   BuildSettle,
@@ -20,11 +20,11 @@ import { parseEvidence } from "../../../src/domain/evidence.js";
 import {
   buildComputerFakes,
   bundleFolder,
-  callOk,
   connectBuildServer,
   expectNoToken,
   startBuildComputer,
 } from "../../fixtures/buildComputerMcp.js";
+import { callOk } from "../../support/mcp/toolResult.js";
 import {
   FAKE_SEGMENTS,
   type FakeApp,
@@ -33,6 +33,7 @@ import {
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { cancelDuringCommit } from "../../fixtures/outputTreeCommit.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { waitFor } from "../../support/testWait.js";
 
 const TASK = {
   name: "add-eggs",
@@ -42,7 +43,6 @@ const TASK = {
   ],
 };
 const WITNESS_ORDER = ["seed", "after_edit", "near_miss", "after_reset"];
-/** The build's screenshots a screen-judged bundle ships as its judge's examples, large enough that its verifier passes 1 MiB. */
 const JUDGE_EXAMPLES = {
   fail: Buffer.alloc(600 * 1024, 1).toString("base64"),
   pass: Buffer.alloc(600 * 1024, 2).toString("base64"),
@@ -55,7 +55,6 @@ const lines = (...text: string[]) => ({
   },
 });
 
-/** A bundle folder holding `task` as the export writes it for the app. */
 const taskBundle = async (task: unknown, app: string) => {
   const parsed = parseDesktopTask(task);
   if (!parsed.ok) throw new Error(parsed.error);
@@ -84,7 +83,6 @@ const witnessed = async (
   task: unknown = TASK,
   server: {
     readonly settle?: BuildSettle;
-    /** Find agent-env on PATH instead of REA_AGENT_ENV_COMMAND naming it. */
     readonly onPath?: boolean;
   } = {},
 ) => {
@@ -121,7 +119,6 @@ const witnessed = async (
   return { app, bundle, computer, runner, client, id, directory, check, act };
 };
 
-/** Act on the app and set its state as that act would leave it. */
 const edit = async (
   witness: Awaited<ReturnType<typeof witnessed>>,
   state: Record<string, unknown>,
@@ -130,7 +127,6 @@ const edit = async (
   witness.app.state = state;
 };
 
-/** Check the seed, the edit and the near miss, each after the act it needs. */
 const throughNearMiss = async (
   witness: Awaited<ReturnType<typeof witnessed>>,
 ) => {
@@ -146,7 +142,6 @@ const parsed = (result: unknown) =>
     (result as { structuredContent: unknown }).structuredContent,
   );
 
-/** A stage its checks leave undecided: refused as a request naming the stage and what left each check undecided, in any wording. */
 const expectUndecided = (
   result: CallToolResult,
   stage: string,
@@ -232,7 +227,6 @@ it.each([false, true])(
 it("witnesses a task: the seed fails, the edit passes, a near miss fails and so does the reset seed", async () => {
   const { app, computer, directory, check, act } = await witnessed();
 
-  // A plain check grades the live state, one result per check, and files nothing.
   const plain = parsed(await check({}));
   expect(plain).toMatchObject({
     task: "add-eggs",
@@ -422,7 +416,6 @@ it("witnesses a task whose check reads a binary file through a reader run in the
   expect(evidence.limitations.join(" ")).toContain("computer-exec/v1");
 });
 
-/** Stand-ins for the runner's model client, agentenv config and MCP client, whose judge answers what `judge-verdict` holds. */
 const JUDGE_STUBS: Readonly<Record<string, string>> = {
   "litellm/__init__.py": String.raw`
 import json, os, types
@@ -496,14 +489,12 @@ it.each([
       false,
       false,
     ]);
-    // Three votes a stage, each shown the two examples and the stage's own screenshot.
     const calls = (await readFile(join(runner.state, "judge-calls"), "utf8"))
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line) as { images: number });
     expect(calls).toHaveLength(12);
     expect(calls.every(({ images }) => images === 3)).toBe(true);
-    // The record says how its results were reached: the bundle's judge, not data/get.
     const evidence = parseEvidence(
       JSON.parse(await readFile(join(directory, "witness.json"), "utf8")),
     );
@@ -526,7 +517,6 @@ it("fails the witness at after_reset when the reset leaves the near miss instead
     ],
   };
   const { app, check, act, directory } = await witnessed(0, {}, task);
-  // The app's reset brings back the near miss rather than the seed.
   Object.assign(app.seed, lines("milk", "egg"));
   await check({ task, stage: "seed", directory });
   await act("type", { text: "x" });
@@ -550,10 +540,11 @@ it("takes the after_reset stage after a reset whose screenshot the computer refu
   const { app, check, client, computer, id } = witness;
   await throughNearMiss(witness);
   computer.refuseNext("computer_screenshot", "no display to capture");
-  await client.callTool({
+  const reset = await client.callTool({
     name: "act_on_build_computer",
     arguments: { computer_id: id, action: "reset", screenshot: true },
   });
+  expect(reset.isError, JSON.stringify(reset)).not.toBe(true);
   expect(app.state).toEqual(app.seed);
   const checked = await check({ stage: "after_reset" });
   expect(checked.isError, JSON.stringify(checked)).not.toBe(true);
@@ -582,7 +573,6 @@ it("ends the witness when the seed already passes, and refuses its later stages"
     status: "failed",
     record: { verdict: "failed", failed_stage: "seed" },
   });
-  // The same seed check returns the record from its own folder, and refuses another.
   expect(
     parsed(await check({ task: passing, stage: "seed", directory })).witness,
   ).toEqual(seed.witness);
@@ -633,6 +623,39 @@ it("refuses a witness without a folder for its record, or one already holding fi
     parseMcpToolError(await check({ stage: "seed", directory: used })).error
       .message,
   ).toContain("not empty");
+});
+
+it("refuses an unusable witness folder before recording", async () => {
+  const { check, computer, directory } = await witnessed();
+  const root = await createTestTempDirectory("witness-unusable-");
+  const regularFile = join(root, "file");
+  await writeFile(regularFile, "occupied");
+  const candidates = [regularFile, join(regularFile, "out")];
+  if (process.platform !== "win32") {
+    const emptyFolder = join(root, "empty");
+    await mkdir(emptyFolder);
+    const emptyLink = join(root, "empty-link");
+    await symlink(emptyFolder, emptyLink);
+    const danglingLink = join(root, "dangling-link");
+    await symlink(join(root, "absent"), danglingLink);
+    candidates.push(emptyLink, danglingLink);
+  }
+  for (const candidate of candidates) {
+    const response = await check({ stage: "seed", directory: candidate });
+    const { error } = parseMcpToolError(response);
+    expect(error.code).toBe("invalid_request");
+    expect(error.message).not.toContain("not empty");
+    expect(error.details?.issues).toMatchObject([
+      { path: ["directory"], reason: "invalid_value" },
+    ]);
+  }
+  expect(computer.recordingRequests).toEqual([]);
+  const seed = parsed(await check({ stage: "seed", directory }));
+  expect(seed.witness).toMatchObject({
+    stage: "seed",
+    held: true,
+    next_stage: "after_edit",
+  });
 });
 
 it("retries a seed whose state read failed, with the recording it began", async () => {
@@ -776,7 +799,6 @@ it("saves a witness record again after a failed save, without checking again", a
   const { check, directory, app } = witness;
   await throughNearMiss(witness);
   await witness.act("reset");
-  // Something else writes into the record's folder, so the save is refused.
   await mkdir(directory, { recursive: true });
   await writeFile(join(directory, "intruder"), "");
   const refused = await check({ stage: "after_reset" });
@@ -791,7 +813,6 @@ it("saves a witness record again after a failed save, without checking again", a
   });
   expect(saved.witness?.record?.stages).toHaveLength(4);
   expect(app.methods.length).toBe(gets);
-  // Saved, the same check returns the record again without checking or writing; any other is refused.
   expect(parsed(await check({ stage: "after_reset" })).witness).toEqual(
     saved.witness,
   );
@@ -844,7 +865,10 @@ it("returns a record saved as its check was cancelled when that check is asked a
       },
       { signal: caller.signal },
     ),
-  ).rejects.toThrow();
+  ).rejects.toMatchObject({
+    code: "REQUEST_TIMEOUT",
+    message: expect.stringContaining("AbortError"),
+  });
   const again = parsed(await witness.check({ stage: "after_reset" }));
   expect(again.witness?.record).toMatchObject({
     path: join(directory, "witness.json"),
@@ -895,13 +919,16 @@ it("keeps a completed reset when the screenshot after it is cancelled", async ()
     },
     { signal: controller.signal },
   );
-  await vi.waitFor(() => expect(witness.app.methods).toContain("data/reset"));
+  await waitFor(() => expect(witness.app.methods).toContain("data/reset"));
   controller.abort();
-  await expect(resetting).rejects.toThrow();
+  await expect(resetting).rejects.toMatchObject({
+    code: "REQUEST_TIMEOUT",
+    message: expect.stringContaining("AbortError"),
+  });
   const near = parseMcpToolError(await witness.check({ stage: "near_miss" }));
   expect(near.error.message).toContain("put the seed back");
   expect(witness.app.state).toEqual(lines("milk"));
-}, 30_000);
+});
 
 it("checks after_reset once the reset sent before it has relaunched the app", async () => {
   const witness = await witnessed(4);
@@ -909,7 +936,7 @@ it("checks after_reset once the reset sent before it has relaunched the app", as
   await throughNearMiss(witness);
   const order: string[] = [];
   const reset = witness.act("reset").then(() => order.push("reset"));
-  await vi.waitFor(() => expect(app.methods.at(-1)).toBe("data/reset"));
+  await waitFor(() => expect(app.methods.at(-1)).toBe("data/reset"));
   const last = await check({ stage: "after_reset" });
   order.push("check");
   await reset;
@@ -925,7 +952,7 @@ it("checks after_reset once the reset sent before it has relaunched the app", as
     outcome: "applied",
   });
   expect(app.methods.slice(-2)).toEqual(["data/reset", "data/get"]);
-}, 30_000);
+});
 
 it("sends progress while a reset waits for the relaunched app", async () => {
   const witness = await witnessed(14);
@@ -939,17 +966,10 @@ it("sends progress while a reset waits for the relaunched app", async () => {
   );
   expect(reset.isError, JSON.stringify(reset)).not.toBe(true);
   expect(progress.length).toBeGreaterThan(0);
-}, 30_000);
+});
 
-/** The shipped timing scaled down a tenfold: a read every 50 ms, a 300 ms window, a 1.5 s bound. */
 const SETTLE: SettleTiming = { intervalMs: 50, windowMs: 300, boundMs: 1500 };
 
-/**
- * SETTLE on a clock that only the settle's waits and the app's `pass` move,
- * so where each read falls against the bound is exact however loaded the
- * host: a read takes no time unless the app passes some, and a timeout aborts
- * when the clock passes its end, which `fired` notes.
- */
 const clocked = () => {
   let now = 0;
   const fired: number[] = [];
@@ -989,7 +1009,6 @@ it("grades a stage on what the app saves after the check starts, with progress w
     parsed(await check({ stage: "seed", directory })).witness,
   ).toMatchObject({ held: true });
   await witness.act("type", { text: "eggs\n" });
-  // The app saves on its own timer, a few reads into the check, as Gnote saves after the last key.
   let gets = 0;
   app.onGet = () => {
     gets += 1;
@@ -1015,7 +1034,6 @@ it("grades a stage on what the app saves after the check starts, with progress w
 });
 
 it("grades files still changing at the bound on the last read, and records that they did not settle", async () => {
-  // A seed that passes every check ends the witness, so the bundle holds that task.
   const passing = {
     ...TASK,
     checks: [
@@ -1027,7 +1045,6 @@ it("grades files still changing at the bound on the last read, and records that 
     settle: settle,
   });
   const reads: number[] = [];
-  // Every read finds the file changed, with eggs on even reads only.
   app.onGet = () => {
     reads.push(now());
     app.state = lines(
@@ -1037,7 +1054,6 @@ it("grades files still changing at the bound on the last read, and records that 
     );
   };
   const plain = parsed(await check({ task: TASK }));
-  // A read every interval, the last an interval before the bound, which is where the next would start.
   expect(reads).toEqual(
     Array.from(
       { length: SETTLE.boundMs / SETTLE.intervalMs },
@@ -1050,7 +1066,6 @@ it("grades files still changing at the bound on the last read, and records that 
     passed: reads.length % 2 === 0 ? 1 : 0,
   });
 
-  // The seed's record shows the stage unsettled.
   const seed = parsed(await check({ stage: "seed", directory }));
   expect(seed.settled).toBe(false);
   expect(
@@ -1075,7 +1090,6 @@ it("counts a slow read's changed files as quiet only from when it returned them"
   let gets = 0;
   app.onGet = () => {
     gets += 1;
-    // The second read starts early and returns a save late; another save lands four reads after it.
     if (gets === 2) {
       pass(240);
       app.state = lines("milk", "eggs");
@@ -1104,14 +1118,12 @@ it("ends reads slower than the bound at the bound, grading the last completed re
   const { app, check } = await witnessed(0, {}, TASK, { settle: settle });
   const slow = (SETTLE.boundMs * 2) / 3;
   const reads: number[] = [];
-  // Each read takes two thirds of the bound; only the first returns eggs.
   app.onGet = () => {
     reads.push(now());
     pass(slow);
     app.state = reads.length === 1 ? lines("milk", "eggs") : lines("milk");
   };
   const plain = parsed(await check({}));
-  // The second read starts as the first returns, and the bound cuts it before it returns.
   expect(reads).toEqual([0, slow]);
   expect(fired).toEqual([SETTLE.boundMs]);
   expect(plain).toMatchObject({ passed: 1, settled: false, read_cut: true });

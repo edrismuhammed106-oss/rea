@@ -9,11 +9,14 @@ import {
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { npmInvocation } from "../../../scripts/lib/npm-invocation.mjs";
 import { execFileOutput } from "../../../src/process/ExecFileOutput.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { copyScriptsWithImports } from "../../support/scriptImportClosure.js";
 
 const run = (
   root: string,
@@ -49,18 +52,16 @@ const commit = (root: string, message: string) =>
 
 const fixture = async () => {
   const root = await createTestTempDirectory("rea-development-tests-");
-  await mkdir(join(root, "scripts", "lib"), { recursive: true });
   await mkdir(join(root, "src"));
-  for (const path of [
-    "scripts/run-development-tests.mjs",
-    "scripts/run-exact-tests.mjs",
-    "scripts/run-exclusive.mjs",
-    "scripts/run-exclusive-command.mjs",
-    "scripts/lib/development-tests.mjs",
-    "scripts/lib/test-projects.mjs",
-    "scripts/lib/windows-owned-command.mjs",
-  ])
-    await copyFile(join(process.cwd(), path), join(root, path));
+  await copyScriptsWithImports(
+    [
+      "scripts/run-development-tests.mjs",
+      "scripts/run-exact-tests.mjs",
+      "scripts/run-exclusive.mjs",
+      "scripts/run-exclusive-command.mjs",
+    ],
+    root,
+  );
   await symlink(
     join(process.cwd(), "node_modules"),
     join(root, "node_modules"),
@@ -70,7 +71,7 @@ const fixture = async () => {
   await writeFile(join(root, ".gitignore"), "node_modules\nselected.txt\n");
   await writeFile(
     join(root, "vitest.config.mjs"),
-    'export default { test: { projects: [{ test: { name: "domain", include: ["src/**/*.test.ts"] } }] } };\n',
+    'export default { test: { fsModuleCache: false, projects: [{ test: { name: "domain", fsModuleCache: false, include: ["src/**/*.test.ts"] } }] } };\n',
   );
   await writeFile(join(root, "src/value.ts"), "export const value = 1;\n");
   await writeFile(
@@ -83,8 +84,6 @@ const fixture = async () => {
   return root;
 };
 
-// Assertions read the child's plain-text summary. An inherited color setting
-// styled the counts in the CI lane; NO_COLOR takes precedence over FORCE_COLOR.
 const testCommand = (root: string, ...arguments_: string[]) =>
   run(
     root,
@@ -92,6 +91,145 @@ const testCommand = (root: string, ...arguments_: string[]) =>
     ["scripts/run-development-tests.mjs", ...arguments_],
     { ...process.env, NO_COLOR: "1" },
   );
+
+const tracedTestCommand = (root: string, ...arguments_: string[]) =>
+  run(
+    root,
+    process.execPath,
+    ["scripts/run-development-tests.mjs", ...arguments_],
+    { ...process.env, GIT_TRACE: "1" },
+  );
+
+describe("development test runner comparison base", () => {
+  it("forwards the comparison base and dry run through check:changed", async () => {
+    const root = await fixture();
+    const base = (await git(root, "rev-parse", "HEAD")).stdout.trim();
+    await git(root, "branch", "comparison");
+    await writeFile(join(root, "src/value.ts"), "export const value = 2;\n");
+    await git(root, "add", "src/value.ts");
+    await commit(root, "change dependency");
+    const { scripts }: { scripts: Record<string, string> } = JSON.parse(
+      await readFile("package.json", "utf8"),
+    );
+    await writeFile(
+      join(root, "package.json"),
+      JSON.stringify({
+        type: "module",
+        scripts: {
+          "check:changed": scripts["check:changed"],
+          "test:changed": scripts["test:changed"],
+          "check:fast": "node fast-check.mjs",
+        },
+      }),
+    );
+    await writeFile(
+      join(root, "fast-check.mjs"),
+      'import { writeFileSync } from "node:fs"; writeFileSync("checked.txt", "ran");',
+    );
+
+    const npm = npmInvocation(
+      [
+        "--silent",
+        "run",
+        "check:changed",
+        "--",
+        "--base",
+        "comparison",
+        "--dry-run",
+      ],
+      process.env,
+    );
+    const { stdout } = await run(root, npm.command, npm.arguments);
+    expect(JSON.parse(stdout)).toMatchObject({
+      base: "comparison",
+      baseCommit: base,
+      dryRun: true,
+      vitestArguments: expect.arrayContaining([`--changed=${base}`]),
+    });
+    expect(await readFile(join(root, "checked.txt"), "utf8")).toBe("ran");
+    await expect(lstat(join(root, "selected.txt"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("keeps Git diagnostics out of the changed-test revision", async () => {
+    const root = await fixture();
+    const head = (await git(root, "rev-parse", "HEAD")).stdout.trim();
+    const plan = await tracedTestCommand(
+      root,
+      "changed",
+      "--base",
+      "HEAD",
+      "--dry-run",
+    );
+    expect(JSON.parse(plan.stdout)).toMatchObject({
+      baseCommit: head,
+      vitestArguments: expect.arrayContaining([`--changed=${head}`]),
+    });
+    expect(plan.stderr).toContain("merge-base");
+  });
+
+  it("tells a shallow checkout to deepen history when the base ref exists", async () => {
+    const upstream = await fixture();
+    const ancestor = (await git(upstream, "rev-parse", "HEAD")).stdout.trim();
+    await git(upstream, "switch", "-c", "feature");
+    await writeFile(
+      join(upstream, "src/value.ts"),
+      "export const value = 2;\n",
+    );
+    await git(upstream, "add", "src/value.ts");
+    await commit(upstream, "feature work");
+    await git(upstream, "switch", "main");
+    await writeFile(join(upstream, "README.md"), "# Main advanced\n");
+    await git(upstream, "add", "README.md");
+    await commit(upstream, "main work");
+
+    const root = await createTestTempDirectory(
+      "rea-shallow-development-tests-",
+    );
+    await git(
+      root,
+      "clone",
+      "--quiet",
+      "--depth=1",
+      "--no-single-branch",
+      "--branch",
+      "feature",
+      pathToFileURL(upstream).href,
+      ".",
+    );
+    await git(root, "fetch", "origin", "main");
+    expect(
+      (await git(root, "rev-parse", "--is-shallow-repository")).stdout.trim(),
+    ).toBe("true");
+    await expect(
+      git(root, "rev-parse", "--verify", "origin/main"),
+    ).resolves.toBeDefined();
+    await expect(
+      tracedTestCommand(root, "changed", "--dry-run"),
+    ).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining(
+        "Deepen the history for both refs (for example, with git fetch --unshallow)",
+      ),
+    });
+    await expect(
+      testCommand(root, "changed", "--dry-run", "--base", "missing-ref"),
+    ).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining(
+        "Fetch origin/main or pass --base REVISION",
+      ),
+    });
+
+    await git(root, "fetch", "--unshallow", "origin");
+    const result = await testCommand(root, "changed", "--dry-run");
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      baseCommit: ancestor,
+      vitestArguments: expect.arrayContaining([`--changed=${ancestor}`]),
+    });
+  });
+});
 
 describe("development test runner symlink aliases", () => {
   it("rejects excluded file and directory aliases without running their targets", async ({
@@ -143,7 +281,7 @@ describe("development test runner symlink aliases", () => {
         kind === "file" ? "src/value.test.ts" : "src/domain/value.test.ts";
       await writeFile(
         join(root, "vitest.config.mjs"),
-        `export default { test: { projects: [{ test: { name: "domain", include: ["${includedSelection}"] } }] } };\n`,
+        `export default { test: { fsModuleCache: false, projects: [{ test: { name: "domain", fsModuleCache: false, include: ["${includedSelection}"] } }] } };\n`,
       );
 
       await expect(
@@ -166,8 +304,8 @@ describe("development test runner symlink aliases", () => {
 describe("development test runner prerequisite ownership", () => {
   it("prepares artifacts for filesystem aliases without folding distinct filenames", async () => {
     const root = await fixture();
-    const canonical = "tests/boundary/mcp/deferredRuntime.test.ts";
-    const selected = "tests/boundary/mcp/DEFERREDRuntime.test.ts";
+    const canonical = "tests/boundary/mcp/guidanceMcp.test.ts";
+    const selected = "tests/boundary/mcp/GUIDANCEMcp.test.ts";
     await mkdir(join(root, "tests/boundary/mcp"), { recursive: true });
     await writeFile(
       join(root, canonical),
@@ -192,7 +330,7 @@ describe("development test runner prerequisite ownership", () => {
         paths: [path],
         needsBuild: true,
         artifactTasks:
-          path === canonical || sameFile ? ["artifacts:mcp-catalog"] : [],
+          path === canonical || sameFile ? ["artifacts:skills"] : [],
         vitestArguments: ["run", path],
       });
     }
@@ -309,7 +447,7 @@ describe("development test runner exact selection", () => {
     );
     await writeFile(
       join(root, "vitest.config.mjs"),
-      'export default { test: { projects: [{ test: { name: "domain", include: ["src/value.test.ts"] } }] } };\n',
+      'export default { test: { fsModuleCache: false, projects: [{ test: { name: "domain", fsModuleCache: false, include: ["src/value.test.ts"] } }] } };\n',
     );
     await expect(
       testCommand(root, "focused", "src/value.test.ts", "src/excluded.test.ts"),
@@ -345,7 +483,7 @@ describe("development test runner exact selection", () => {
     );
     await writeFile(
       join(root, "vitest.config.mjs"),
-      'export default { test: { projects: ["domain", "evaluation"].map(name => ({ test: { name, env: { REA_TEST_PROJECT: name }, include: ["src/value.test.ts"] } })) } };\n',
+      'export default { test: { fsModuleCache: false, projects: ["domain", "evaluation"].map(name => ({ test: { name, fsModuleCache: false, env: { REA_TEST_PROJECT: name }, include: ["src/value.test.ts"] } })) } };\n',
     );
     await testCommand(root, "focused", "src/value.test.ts");
     for (const name of ["domain", "evaluation"])
@@ -434,7 +572,6 @@ describe("development test runner cancellation", () => {
         await closed;
       }
     },
-    20_000,
   );
 });
 
@@ -510,7 +647,7 @@ describe("development test runner public CLI", () => {
     expect(changed.stdout).toContain("1 passed");
     const focused = await testCommand(root, "focused", "src/value.test.ts");
     expect(focused.stdout).toContain("1 passed");
-  }, 60_000);
+  });
 
   it("reports a missing comparison base and rejects missing or compiled-boundary paths", async () => {
     const root = await fixture();

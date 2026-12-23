@@ -1,12 +1,12 @@
 import { z } from "zod";
 import { safeParseUtf8Json } from "../../domain/safeJson.js";
-import { ArtifactReaderFailure } from "../../artifacts/ArtifactReader.js";
-import type { AnalysisCapturedOutput } from "../../domain/analysisErrorBase.js";
-import type { ArtifactResourceScope } from "../../artifacts/ArtifactResourceScope.js";
 import {
+  ArtifactReaderFailure,
+  type ArtifactResourceScope,
   normalizeArtifactPath,
   ArtifactPathRegistry,
-} from "../../artifacts/ArtifactPaths.js";
+} from "../../resources/index.js";
+import type { AnalysisCapturedOutput } from "../../domain/analysisErrorBase.js";
 import {
   AnalysisAccessDeniedError,
   AnalysisArtifactChangedError,
@@ -15,13 +15,10 @@ import {
 } from "../../domain/analysisErrorCore.js";
 import { ProviderAdapterError } from "../../domain/providerAdapterError.js";
 import type { JavaScriptRecoveryResult } from "../../domain/javascript/javascriptRecovery.js";
-import {
-  isRecoveryFileSizeError,
-  readRecoveryFile,
-  recoveryFailureMessage,
-} from "./RecoveryFiles.js";
+import { isRecoveryFileSizeError, readRecoveryFile } from "./RecoveryFiles.js";
 import { RECOVERY_LIMITS, wakaruFixedLimitRecovery } from "./WakaruRelease.js";
 import type { runWakaruCommand } from "./WakaruCommand.js";
+import { errorMessage } from "../../kernel/errorMessage.js";
 
 const warningSchema = z.looseObject({
   filename: z.string(),
@@ -61,7 +58,6 @@ const provenanceSchema = z.looseObject({
 
 const OPERATION = "recover_javascript_sources";
 
-/** Keep the reader's exact cleanup owner alongside the finished command output. */
 export class WakaruReportReadFailure extends Error {
   constructor(
     readonly failure: ArtifactReaderFailure,
@@ -80,12 +76,6 @@ type ReportContext = {
   signal?: AbortSignal;
 };
 
-/**
- * Parse producer JSON before projecting provider-neutral artifacts. Wakaru adds
- * fields and category values within a major version, so unknown keys are kept
- * and `status` stays the reported string; identity, path, range and file-set
- * checks below remain exact.
- */
 export const parseWakaruReports = async (context: ReportContext) => {
   const { execution, provenancePath, resources, signal } = context;
 
@@ -144,7 +134,7 @@ export const parseWakaruReports = async (context: ReportContext) => {
       cause,
       ...wakaruReportGuidance(cause),
       diagnostics: {
-        reason: `Unusable Wakaru recovery report: ${recoveryFailureMessage(cause)}`,
+        reason: `Unusable Wakaru recovery report: ${errorMessage(cause)}`,
         exit_code: execution.exit_code,
         signal: execution.signal,
         stdout: execution.stdout,
@@ -156,7 +146,6 @@ export const parseWakaruReports = async (context: ReportContext) => {
 
 const PROVENANCE_REPORT_ALLOWANCE = `Wakaru provenance report exceeds the ${String(RECOVERY_LIMITS.reportBytes)}-byte report allowance`;
 
-/** Report-size refusals name the fixed allowance; other read failures stay unchanged. */
 const readWakaruProvenanceReport = async (
   path: string,
   signal: AbortSignal | undefined,
@@ -179,7 +168,6 @@ const readWakaruProvenanceReport = async (
   }
 };
 
-/** Keep fixed-limit guidance when the report parser wraps the producing error. */
 const wakaruReportGuidance = (
   cause: unknown,
 ): { readonly userMessage?: string; readonly remediationAction?: string } => {
@@ -259,13 +247,11 @@ const utf8Boundary = (bytes: Buffer, offset: number): boolean => {
   return value === undefined || (value & 0xc0) !== 0x80;
 };
 
-/** Translate extraction byte ranges without claiming rewritten line positions. */
 export const recoveryRanges = (
   ranges: readonly [number, number][],
 ): JavaScriptRecoveryResult["modules"][number]["provenance"]["byte_ranges"] =>
   ranges.map(([start, end]) => ({ start, end }));
 
-/** Validate a source map's representation; preserve its unverified mapping bytes. */
 export const validateRecoverySourceMap = (
   bytes: Buffer,
   filename: string,
@@ -283,7 +269,7 @@ export const validateRecoverySourceMap = (
   } catch (cause: unknown) {
     throw new AnalysisOutputError(
       OPERATION,
-      `Invalid emitted source map for ${filename}: ${recoveryFailureMessage(cause)}`,
+      `Invalid emitted source map for ${filename}: ${errorMessage(cause)}`,
       { cause },
     );
   }

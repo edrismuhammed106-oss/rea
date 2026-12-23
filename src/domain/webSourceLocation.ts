@@ -1,11 +1,12 @@
+import { deadlineParameterLimit } from "./analysisResourceLimits.js";
 import {
   localSourceMapLimitsSchema,
   WEB_SOURCE_MAP_LIMITS,
 } from "./sourceMapLimits.js";
-export { WEB_SOURCE_MAP_LIMITS } from "./sourceMapLimits.js";
 import { z } from "zod";
 import {
   browserDeadlineIncrease,
+  type BrowserDeadlineRecovery,
   browserDeadlineRetry,
   optionalBrowserDeadlineMs,
 } from "./browserDeadline.js";
@@ -18,13 +19,11 @@ import {
   webArtifactFileSchema,
 } from "./webScriptArtifacts.js";
 
-/** JavaScript source-map positions use UTF-16 columns and one-based lines. */
 export const webSourcePositionSchema = z.strictObject({
   line: z.int().min(1),
   column: z.int().min(0),
 });
 
-/** Trace one explicit generated position through an explicitly paired local map. */
 export const webSourceLocationInputSchema = selectedWebScriptInputSchema.extend(
   {
     source_map: z.strictObject({
@@ -67,7 +66,6 @@ const originalContentSchema = z.discriminatedUnion("state", [
   }),
 ]);
 
-/** Keep every matching segment, including anonymous mappings and duplicate URLs. */
 export const webSourceMapMatchSchema = z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("generated-only") }),
   z.strictObject({
@@ -92,7 +90,6 @@ export const webSourceMapMatchSchema = z.discriminatedUnion("state", [
   }),
 ]);
 
-/** Codec observations; map association and deployment authenticity remain selected context. */
 export const webSourceMapReportSchema = z.strictObject({
   source_map_sha256: digestSchema,
   url_context: z.string().min(1),
@@ -103,8 +100,6 @@ export const webSourceMapReportSchema = z.strictObject({
       version: z.string().min(1),
       v8_heap_limit_bytes: z.int().min(1),
     }),
-    // Bun reports V8-shaped heap statistics but does not enforce V8 heap flags.
-    // On Windows REA instead enforces a Job Object commit limit on the codec.
     z.strictObject({
       id: z.literal("bun"),
       version: z.string().min(1),
@@ -127,20 +122,22 @@ export const webSourceMapReportSchema = z.strictObject({
   diagnostics: z.array(z.string()),
 });
 
-/** Decode deadline used when decode_timeout_ms is omitted. */
 export const DEFAULT_WEB_SOURCE_MAP_DECODE_TIMEOUT_MS =
   WEB_SOURCE_MAP_LIMITS.decodeTimeoutMs;
 
-/** Source-map decode deadlineExpired text for trace_web_source_location. */
 export const webSourceMapDecodeTimeoutRecovery = (
   timeoutMs: number,
-): { readonly userMessage: string; readonly remediationAction: string } => ({
+): BrowserDeadlineRecovery => ({
   userMessage: `trace_web_source_location reached its ${String(timeoutMs)} ms source-map decode deadline (deadlineExpired) for decode_timeout_ms. No partial mapping is returned. This is not the MCP client deadline.`,
-  remediationAction: `${browserDeadlineIncrease("decode_timeout_ms", timeoutMs, DEFAULT_WEB_SOURCE_MAP_DECODE_TIMEOUT_MS, "--decode-timeout-ms")} ${browserDeadlineRetry} Byte, record and heap admission are separate per-call source_map_limits fields; changing the deadline does not raise them.`,
+  limit: deadlineParameterLimit(
+    "decode_timeout_ms",
+    timeoutMs,
+    DEFAULT_WEB_SOURCE_MAP_DECODE_TIMEOUT_MS,
+  ),
+  remediationAction: `${browserDeadlineIncrease("decode_timeout_ms", timeoutMs, DEFAULT_WEB_SOURCE_MAP_DECODE_TIMEOUT_MS)} ${browserDeadlineRetry} Byte, record and heap admission are separate per-call source_map_limits fields; changing the deadline does not raise them.`,
 });
 export type WebSourceMapReport = z.output<typeof webSourceMapReportSchema>;
 
-/** Selected capture/map byte identities and complete point attribution inline. */
 export const webSourceLocationResultSchema = webSourceMapReportSchema.extend({
   manifest: capturedWebManifestIdentitySchema,
   source: webArtifactFileSchema.extend({

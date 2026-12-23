@@ -1,6 +1,7 @@
+import { gamecubeDolTargetFixture } from "../domain/gamecubeDol.fixture.js";
 import { AnalysisSettings } from "../application/AnalysisSettings.js";
 import { runtimeAnalysisConfig } from "../config/runtimeAnalysisSettings.js";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createTestTempDirectory } from "../../tests/fixtures/temporaryDirectory.js";
@@ -14,7 +15,10 @@ import {
   RecordingIdaMcp,
   createIdaTarget,
 } from "../../tests/fixtures/idaMcp.js";
+import { inspectIdaRegistration } from "./IdaDoctor.js";
 import { IdaProvider } from "./IdaProvider.js";
+import { IDA_NOT_CONFIGURED_REMEDIATION } from "./IdaConfiguration.js";
+import { rawLoadAtEntry } from "../domain/rawBinary.fixture.js";
 
 it.each([
   { state: "unconfigured", selected: false, content: undefined },
@@ -54,6 +58,22 @@ it.each([
       expect(snapshot.availability.diagnostics).not.toHaveProperty(
         "configuration_remediation",
       );
+      if (!selected && snapshot.availability.status === "unavailable")
+        expect(snapshot.availability.remediation).toBe(
+          IDA_NOT_CONFIGURED_REMEDIATION,
+        );
+      if (selected && snapshot.availability.status === "unavailable") {
+        const doctor = await inspectIdaRegistration(path, {
+          retain: () => undefined,
+          run: (operation) => operation(),
+        });
+        expect(
+          doctor.checks.find(({ name }) => name === "registration"),
+        ).toMatchObject({
+          ok: false,
+          remediation: snapshot.availability.remediation,
+        });
+      }
       expect(connect).not.toHaveBeenCalled();
     } finally {
       const closed = await provider.closeOwnedResources();
@@ -62,12 +82,46 @@ it.each([
   },
 );
 
+it("refuses every entry point while its launch setting is invalid", async () => {
+  const config = parseConfig({ REA_IDA_MCP_CONFIG: "relative.json" });
+  if (!config.ok) throw config.error;
+  const provider = new IdaProvider(config.value, {}, () => {
+    throw new Error("a refused provider must not connect to IDA");
+  });
+  const { availability, capabilities } =
+    await provider.inspectReadinessSnapshot();
+  expect(availability).toMatchObject({
+    status: "unavailable",
+    code: "open_options_invalid",
+    reason: expect.stringContaining("REA_IDA_MCP_CONFIG"),
+    remediation: expect.stringContaining("restart REA"),
+    diagnostics: { configured: true, registration_path: null },
+  });
+  expect(capabilities.some(({ available }) => available)).toBe(false);
+  const { root, target } = await createIdaTarget();
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const profile = await provider.resolveAnalysisProfile(target);
+  if (profile.ok) throw new Error("Expected a configuration refusal");
+  expect(profile.error).toMatchObject({
+    settings: [
+      {
+        setting: "REA_IDA_MCP_CONFIG",
+        constraint: "REA_IDA_MCP_CONFIG must be absolute",
+      },
+    ],
+  });
+});
+
 it("keeps a selected valid registration distinct from a live IDA connection", async () => {
   const root = await createTestTempDirectory("rea-ida-configured-");
   const path = join(root, "registration.json");
   await writeFile(
     path,
-    JSON.stringify({ mode: "attached", url: "http://127.0.0.1:13337/mcp" }),
+    JSON.stringify({
+      mode: "attached",
+      url: "http://127.0.0.1:13337/mcp",
+      protocol: "native",
+    }),
   );
   const config = parseConfig({ REA_IDA_MCP_CONFIG: path });
   if (!config.ok) throw config.error;
@@ -143,6 +197,23 @@ it.each(["missing", "file", "directory", "omitted"] as const)(
           )?.reason,
         ).toContain("direct call edges");
       } else expect(snapshot.availability.status).toBe("available");
+      const doctor = await inspectIdaRegistration(registration, {
+        retain: () => undefined,
+        run: (operation) => operation(),
+      });
+      expect(doctor.available).toBe(
+        snapshot.availability.status === "available",
+      );
+      const workspaceCheck = doctor.checks.find(
+        ({ name }) => name === "private_workspace",
+      );
+      if (snapshot.availability.status === "unavailable")
+        expect(workspaceCheck).toMatchObject({
+          ok: false,
+          detail: snapshot.availability.reason,
+          remediation: snapshot.availability.remediation,
+        });
+      else expect(workspaceCheck).toMatchObject({ ok: true });
       expect((await readdir(root)).sort()).toEqual(before);
       expect(connect).not.toHaveBeenCalled();
     } finally {
@@ -158,25 +229,7 @@ describe("IDA provider target support", () => {
     if (!config.ok) throw new Error("expected valid configuration");
     const provider = new IdaProvider(config.value, {});
     expect(
-      provider.inspectTargetSupport({
-        path: "/tmp/game.dol",
-        sha256: "a".repeat(64),
-        kind: "executable",
-        format: "gamecube-dol",
-        architecture: "powerpc",
-        availableArchitectures: ["powerpc"],
-        byteOrder: "big",
-        bits: 32,
-        entryPoint: "0x80003100",
-        entryPointSource: "dol-header",
-        dol: {
-          sections: [],
-          bss: { address: 0, size: 0 },
-          bssOverlaps: [],
-          bssGaps: [],
-          entryPoint: 0x8000_3100,
-        },
-      }),
+      provider.inspectTargetSupport(gamecubeDolTargetFixture()),
     ).toMatchObject({
       status: "unsupported",
       code: "target_format_unsupported",
@@ -195,8 +248,7 @@ describe("IDA provider target support", () => {
         format: "raw-binary",
         architecture: "arm",
         availableArchitectures: ["arm"],
-        entryPoint: "0x8000000",
-        entryPointSource: "0x8000000",
+        rawLoad: rawLoadAtEntry("0x8000000"),
       }),
     ).toMatchObject({
       status: "unsupported",
@@ -229,8 +281,6 @@ describe("IDA provider target support", () => {
     const provider = new IdaProvider(config.value, {});
     const admitted: readonly string[] = ["x86", "x86_64", "arm", "arm64"];
     for (const architecture of BINARY_ARCHITECTURES) {
-      // Admission reads only kind, format and family, so one ELF shape
-      // covers every recognized family, including any added later.
       const support = provider.inspectTargetSupport({
         path: "/tmp/fixture.elf",
         sha256: "a".repeat(64),
@@ -296,10 +346,12 @@ it.each(["http", "stdio"] as const)(
             transport === "http"
               ? {
                   url: "http://127.0.0.1:8745/mcp",
+                  protocol: "native",
                   headers: { Authorization: token, "X-Input": "retained" },
                 }
               : {
                   command: "fixture",
+                  protocol: "native",
                   env: { PRIVATE_VALUE: token, IDADIR: "/fixture/ida" },
                   sensitive: { env: ["PRIVATE_VALUE"] },
                 },
@@ -327,6 +379,7 @@ it.each(["http", "stdio"] as const)(
           transport === "http"
             ? {
                 url: "http://127.0.0.1:8745/mcp",
+                protocol: "native",
                 headers: {
                   Authorization: "second credential",
                   "X-Input": "changed input",
@@ -334,6 +387,7 @@ it.each(["http", "stdio"] as const)(
               }
             : {
                 command: "fixture",
+                protocol: "native",
                 env: {
                   PRIVATE_VALUE: "second credential",
                   IDADIR: "/changed/ida",
@@ -356,14 +410,16 @@ it.each(["http", "stdio"] as const)(
 it("applies runtime regex budgets through a bound IDA client and recovers in the same session", async () => {
   const { root, target } = await createIdaTarget();
   const path = join(root, "registration.json");
-  let client:
-    | import("../application/AnalysisProvider.js").AnalysisClient
-    | undefined;
+  let client: import("../ports/AnalysisProvider.js").AnalysisClient | undefined;
   let provider: IdaProvider | undefined;
   try {
     await writeFile(
       path,
-      JSON.stringify({ mode: "attached", url: "http://127.0.0.1:13337/mcp" }),
+      JSON.stringify({
+        mode: "attached",
+        url: "http://127.0.0.1:13337/mcp",
+        protocol: "native",
+      }),
     );
     const parsed = parseConfig({ REA_IDA_MCP_CONFIG: path });
     if (!parsed.ok) throw parsed.error;
@@ -371,10 +427,10 @@ it("applies runtime regex budgets through a bound IDA client and recovers in the
     const producer = new RecordingIdaMcp(target, "attached");
     const value = "a".repeat(40) + "!";
     producer.overrideCall = (name) =>
-      name === "list_strings"
+      name === "find_regex"
         ? {
-            data: [{ address: "0x3000", length: value.length, string: value }],
-            next_offset: null,
+            matches: [{ addr: "0x3000", string: value }],
+            cursor: { done: true },
           }
         : undefined;
     provider = new IdaProvider(
@@ -405,6 +461,13 @@ it("applies runtime regex budgets through a bound IDA client and recovers in the
     expect(failed).toMatchObject({
       ok: false,
       error: {
+        _tag: "AnalysisResourceConstraintError",
+        operation: "search_strings",
+        resource: "cpu",
+        reportedLimits: {
+          matching_deadline_ms: 100,
+          matching_deadline_source: "runtime",
+        },
         limit: {
           setting: "regex.matching_deadline_ms",
           effective_value: 100,

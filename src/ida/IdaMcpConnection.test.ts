@@ -16,19 +16,21 @@ import {
   AnalysisTimeoutError,
 } from "../domain/analysisErrorCore.js";
 import { readSettledHealth } from "./IdaBusyHealth.js";
+import { idaConnectionDependencies } from "../../tests/support/idaConnectionDependencies.js";
 
 describe("upstream IDA tool result decoding", () => {
-  it("leaves successful legacy, structured, and native evidence unchanged", () => {
+  it("leaves successful JSON text, structured, and native evidence unchanged", () => {
     const redact = createIdaDiagnosticRedactor({
       url: "http://127.0.0.1:12345/mcp",
       headers: { Authorization: "Bearer fixture-secret" },
       mode: "attached",
+      protocol: "native",
       timeoutMs: 1000,
     });
     const evidence = "Caller-selected fixture-secret evidence";
     expect(
       decodeIdaToolResult(
-        { content: [{ type: "text", text: evidence }] },
+        { content: [{ type: "text", text: JSON.stringify(evidence) }] },
         undefined,
         redact,
       ),
@@ -42,7 +44,10 @@ describe("upstream IDA tool result decoding", () => {
     ).toEqual({ evidence });
     expect(
       decodeIdaToolResult(
-        { content: [{ type: "text", text: JSON.stringify({ evidence }) }] },
+        {
+          content: [{ type: "text", text: JSON.stringify({ evidence }) }],
+          structuredContent: { result: [], _output_truncated: true },
+        },
         "native",
         redact,
       ),
@@ -53,6 +58,7 @@ describe("upstream IDA tool result decoding", () => {
       url: "http://127.0.0.1:12345/mcp",
       headers: { Authorization: "Bearer fixture-secret" },
       mode: "attached",
+      protocol: "native",
       timeoutMs: 1000,
     });
     expect(() =>
@@ -74,7 +80,7 @@ describe("upstream IDA tool result decoding", () => {
       "Download /caller/output?cursor=kept using [redacted transport credential]",
     );
   });
-  it("decodes scalar wrappers and legacy text without dropping structured dictionaries", () => {
+  it("decodes scalar wrappers and JSON text without dropping structured dictionaries", () => {
     expect(
       decodeIdaToolResult({
         content: [],
@@ -101,11 +107,13 @@ describe("upstream IDA tool result decoding", () => {
         content: [{ type: "text", text: '[{"address":"0x1000"}]' }],
       }),
     ).toEqual([{ address: "0x1000" }]);
-    expect(
+  });
+  it("rejects truncated JSON text without a structured result", () => {
+    expect(() =>
       decodeIdaToolResult({
-        content: [{ type: "text", text: "int main(void);" }],
+        content: [{ type: "text", text: '{"code": "int main(' }],
       }),
-    ).toBe("int main(void);");
+    ).toThrow("IDA MCP returned malformed JSON text.");
   });
   it("preserves upstream failures and rejects truncated previews that still satisfy item schemas", () => {
     expect(() => decodeIdaToolResult({ content: [] })).toThrow(
@@ -144,7 +152,6 @@ const failingHttpConnection = (
   credential: string,
   response: Response | Error,
 ) => {
-  // Exercise the real SDK consumer with an explicitly simulated Fetch boundary.
   vi.stubGlobal(
     "fetch",
     response instanceof Error
@@ -156,9 +163,11 @@ const failingHttpConnection = (
       url: "http://127.0.0.1:12345/mcp",
       headers: { Authorization: "Custom " + credential },
       mode: "attached",
+      protocol: "native",
       timeoutMs: 1000,
     },
     {},
+    idaConnectionDependencies(),
   );
 };
 
@@ -257,9 +266,11 @@ it("preserves the SDK request timeout as a typed IDA timeout", async () => {
       url: "http://127.0.0.1:12345/mcp",
       headers: { Authorization: "Bearer fixture-secret" },
       mode: "attached",
+      protocol: "native",
       timeoutMs,
     },
     {},
+    idaConnectionDependencies(),
   );
   try {
     await expect(connection.connect()).resolves.toEqual([]);
@@ -323,9 +334,11 @@ it("bounds a stalled health poll by the remaining readiness deadline", async () 
       url: "http://127.0.0.1:12345/mcp",
       headers: {},
       mode: "headless",
+      protocol: "modern",
       timeoutMs,
     },
     {},
+    idaConnectionDependencies(),
   );
   try {
     await connection.connect();
@@ -476,9 +489,11 @@ const withIdaResource = async (
       url: "http://127.0.0.1:12345/mcp",
       headers: {},
       mode: "attached",
+      protocol: "native",
       timeoutMs: 1000,
     },
     {},
+    idaConnectionDependencies(),
   );
   try {
     await connection.connect();
@@ -539,6 +554,7 @@ it("owns unclassified truncated-output hints separately from their context", () 
   const diagnostic = createIdaDiagnosticRedactor({
     url: "http://127.0.0.1:12345/mcp",
     mode: "attached",
+    protocol: "native",
     timeoutMs: 1000,
     headers: { Authorization: 'Custom q"uote' },
   });
@@ -641,11 +657,16 @@ it("uses the actual SDK abort outcome to preserve the caller reason", async () =
       url: "http://127.0.0.1:12345/mcp",
       headers: {},
       mode: "attached",
+      protocol: "native",
       timeoutMs: 1000,
     },
     {},
+    idaConnectionDependencies(),
   );
   const controller = new AbortController();
+  controller.signal.addEventListener("abort", (event) => {
+    event.stopImmediatePropagation();
+  });
   const reason = { caller: "exact opaque reason" };
   try {
     await connection.connect();
@@ -687,7 +708,6 @@ it("keeps a real SDK physical failure when abort arrives during its outer unwind
     .spyOn(Client.prototype, "callTool")
     .mockImplementation(function (this: Client, params, options) {
       return callTool.call(this, params, options).catch((cause: unknown) => {
-        // The SDK has already rejected this request. Delay only its outer unwind.
         queueMicrotask(() => controller.abort(reason));
         throw cause;
       });
@@ -697,9 +717,11 @@ it("keeps a real SDK physical failure when abort arrives during its outer unwind
       url: "http://127.0.0.1:12345/mcp",
       headers: {},
       mode: "attached",
+      protocol: "native",
       timeoutMs: 1000,
     },
     {},
+    idaConnectionDependencies(),
   );
   try {
     await connection.connect();
@@ -775,20 +797,40 @@ it("keeps error, truncation and native-text precedence ahead of structured JSON 
       "native",
     ),
   ).toEqual({ complete: true });
+  const preview = {
+    content: [],
+    structuredContent: { result: [{ observed: true }] },
+  };
+  expect(() => decodeIdaToolResult(preview, "native")).toThrow(
+    "omitted its complete JSON text result",
+  );
+  expect(() =>
+    decodeIdaToolResult(
+      {
+        ...preview,
+        content: [{ type: "text", text: "broken JSON" }],
+      },
+      "native",
+    ),
+  ).toThrow("returned malformed JSON text");
 });
 
 it("requires a valid content array even when IDA supplies structured evidence", () => {
-  for (const content of [
-    "invalid",
-    undefined,
-    null,
-    {},
-    [null],
-    [{ type: "text", text: 42 }],
-  ])
+  for (const [content, path] of [
+    ["invalid", ["content"]],
+    [undefined, ["content"]],
+    [null, ["content"]],
+    [{}, ["content"]],
+    [[null], ["content", 0]],
+    [[{ type: "text", text: 42 }], ["content", 0, "text"]],
+  ] as const)
     expect(() =>
       decodeIdaToolResult({ content, structuredContent: { observed: true } }),
-    ).toThrow();
+    ).toThrow(
+      expect.objectContaining({
+        issues: [expect.objectContaining({ path, code: "invalid_type" })],
+      }),
+    );
 });
 
 it("selects structured IDA evidence ahead of text while admitting mixed content", () => {
@@ -801,16 +843,25 @@ it("selects structured IDA evidence ahead of text while admitting mixed content"
   ).toEqual({ observed: true });
   expect(
     decodeIdaToolResult({
-      content: [image, { type: "text", text: "fallback" }],
+      content: [image, { type: "text", text: '{"fallback":true}' }],
     }),
-  ).toBe("fallback");
-  for (const structuredContent of [null, [], "invalid", { observed: Infinity }])
+  ).toEqual({ fallback: true });
+  for (const [structuredContent, path] of [
+    [null, ["structuredContent"]],
+    [[], ["structuredContent"]],
+    ["invalid", ["structuredContent"]],
+    [{ observed: Infinity }, []],
+  ] as const)
     expect(() =>
       decodeIdaToolResult({
         content: [{ type: "text", text: "fallback" }],
         structuredContent,
       }),
-    ).toThrow();
+    ).toThrow(
+      expect.objectContaining({
+        issues: [expect.objectContaining({ path, code: "custom" })],
+      }),
+    );
   expect(() => decodeIdaToolResult({ content: [image] })).toThrow(
     "empty observation",
   );
@@ -825,13 +876,24 @@ it("selects structured IDA evidence ahead of text while admitting mixed content"
 });
 
 it("requires complete native IDA JSON text despite usable structured content", () => {
-  for (const content of [[], [{ type: "text", text: "plain text" }]])
+  for (const [content, refusal] of [
+    [[], "Native IDA MCP omitted its complete JSON text result."],
+    [
+      [{ type: "text", text: "plain text" }],
+      "IDA MCP returned malformed JSON text.",
+    ],
+  ] as const)
     expect(() =>
       decodeIdaToolResult(
         { content, structuredContent: { observed: true } },
         "native",
       ),
-    ).toThrow();
+    ).toThrow(
+      expect.objectContaining({
+        _tag: "AnalysisProtocolError",
+        message: refusal,
+      }),
+    );
 });
 
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -841,9 +903,11 @@ const cleanupConnection = () =>
       url: "http://127.0.0.1:12345/mcp",
       headers: {},
       mode: "attached",
+      protocol: "native",
       timeoutMs: 1000,
     },
     {},
+    idaConnectionDependencies(),
   );
 
 it("refuses an oversized HTTP error promptly and retains its exact pending cancellation for retry", async () => {
@@ -946,7 +1010,6 @@ it("preserves independent transport-close and exact rejected response-cancellati
     expect(cancel).toHaveBeenCalledOnce();
   } finally {
     transportClose.mockRestore();
-    // A rejected Web Stream cancel cannot be retried; keep its exact failure.
     await connection.close().catch(() => undefined);
   }
 });
@@ -1087,9 +1150,11 @@ it.each(["completed", "pending", "rejected"] as const)(
         url: "http://127.0.0.1:12345/mcp",
         headers: {},
         mode: "attached",
+        protocol: "native",
         timeoutMs: 30,
       },
       {},
+      idaConnectionDependencies(),
     );
     try {
       const failure = await connection
@@ -1160,6 +1225,9 @@ it("closes an acquired parked error reader after caller abort and preserves the 
   });
   const connection = cleanupConnection();
   const controller = new AbortController();
+  controller.signal.addEventListener("abort", (event) => {
+    event.stopImmediatePropagation();
+  });
   const reason = { caller: "parked diagnostic abort" };
   try {
     await connection.connect();

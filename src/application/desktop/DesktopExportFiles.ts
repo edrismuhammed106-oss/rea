@@ -1,13 +1,12 @@
-import { AnalysisCancelledError } from "../../domain/analysisErrorCore.js";
+import { cancelledBy } from "../../domain/analysisErrorCore.js";
 import {
   DESKTOP_VIEW_DEFAULTS,
   desktopViewFileLimitMessage,
   type DesktopViewPolicy,
 } from "../../domain/desktop/desktopViewPolicy.js";
-import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 
-import type { SafeOutputTree } from "../../artifacts/SafeOutputTree.js";
+import type { SafeOutputTree } from "../../resources/index.js";
 import type {
   DesktopAppExportPlan,
   SeedScrubReport,
@@ -31,22 +30,19 @@ import { err } from "../../domain/result.js";
 import { refuse } from "./DesktopExportInstall.js";
 import type { RetainedContent } from "./DesktopRetainedContent.js";
 import { readZipView } from "./DesktopZipView.js";
+import { sha256Hex } from "../../kernel/sha256Hex.js";
 
-/** A file the export writes from bytes it made. */
 export interface GeneratedFile {
   readonly path: string;
   readonly bytes: Buffer;
-  /** Whether what it was made from holds the identity in a spelling its bytes do not show, such as a decoded escape. */
   readonly holdsIdentity?: boolean;
 }
 
-/** A seed file's retained digest and the format the state view read it as. */
 export interface SeedVersion {
   readonly sha256: string;
   readonly format: string | null;
 }
 
-/** A bundle file copied from retained content: a seed, with its home path and format, or an apt key. */
 export interface RetainedCopy {
   readonly path: string;
   readonly digest: string;
@@ -54,7 +50,6 @@ export interface RetainedCopy {
   readonly seed?: { readonly home: string; readonly format: string | null };
 }
 
-/** The files a bundle holds; the README is made last, from what the seeds' scrub found. */
 export interface ExportBundle {
   readonly generated: readonly GeneratedFile[];
   readonly copies: readonly RetainedCopy[];
@@ -62,7 +57,6 @@ export interface ExportBundle {
   readonly readme: (scrub: SeedScrubReport) => GeneratedFile;
 }
 
-/** Each seed by its home path, then each distinct apt key in the environment folder. */
 export const retainedCopies = (
   plan: DesktopAppExportPlan,
   seeds: ReadonlyMap<string, SeedVersion>,
@@ -84,16 +78,13 @@ export const retainedCopies = (
   })),
 ];
 
-/** A retained file's bytes, refused when they cannot be read. */
 const retainedBytes = async (
   content: RetainedContent,
   copy: RetainedCopy,
   signal: AbortSignal | undefined,
 ): Promise<Buffer> => {
   if (signal?.aborted === true)
-    throw new AnalysisCancelledError("export_desktop_application", {
-      cause: signal.reason,
-    });
+    throw cancelledBy("export_desktop_application", signal);
   const bytes = await content.read(copy.digest, signal);
   if (!bytes.ok)
     throw refuse(
@@ -104,11 +95,6 @@ const retainedBytes = async (
   return bytes.value;
 };
 
-/**
- * A seed as it ships: LibreOffice's recovery list left out, then the
- * identity scrubbed, a gzip seed's inside its document. LibreOffice writes
- * its registry uncompressed, so a gzip seed holds no recovery list to drop.
- */
 const shippedSeed = (
   bytes: Buffer,
   seed: NonNullable<RetainedCopy["seed"]>,
@@ -125,7 +111,6 @@ const shippedSeed = (
   };
 };
 
-/** A seed's bytes as the bundle ships them, for a task's reader to read at the seed. */
 export const shippedSeedBytes = async (
   content: RetainedContent,
   copy: RetainedCopy,
@@ -138,10 +123,6 @@ export const shippedSeedBytes = async (
     : (shippedSeed(bytes, copy.seed, identity).bytes ?? bytes);
 };
 
-/**
- * The view of each rewritten seed, including a formerly unreadable gzip
- * seed, as the bundle ships it: the computer starts from these bytes.
- */
 export const shippedSeedViews = async (
   content: RetainedContent,
   copies: readonly RetainedCopy[],
@@ -189,14 +170,6 @@ export const shippedSeedViews = async (
   return views;
 };
 
-/**
- * Write the generated files, then each retained file as it is read, so one at
- * a time is in memory: a seed whose text names the capture host, or that
- * holds LibreOffice's recovery list, becomes a generated file with its own
- * digest, and a gzip seed whose document did not change is listed apart as
- * recompressed. The README follows, listing them. Every file is listed as
- * unscrubbed whose path or content still holds the identity.
- */
 export const writeFiles = async (
   tree: SafeOutputTree,
   content: RetainedContent,
@@ -217,8 +190,7 @@ export const writeFiles = async (
       Readable.from([bytes]),
       {
         bytes: bytes.length,
-        sha256:
-          shipped.sha256 ?? createHash("sha256").update(bytes).digest("hex"),
+        sha256: shipped.sha256 ?? sha256Hex(bytes),
       },
       signal,
     );

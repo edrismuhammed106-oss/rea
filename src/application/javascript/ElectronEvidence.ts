@@ -1,6 +1,7 @@
+import { unknownTarget } from "../../domain/targetIdentity.js";
 import { isDeepStrictEqual } from "node:util";
 import type { JsonValue } from "../../domain/jsonValue.js";
-import type { ProviderIdentity } from "../AnalysisProvider.js";
+import type { ProviderIdentity } from "../../ports/AnalysisProvider.js";
 import {
   createEvidence,
   type Evidence,
@@ -13,7 +14,6 @@ import type {
   ListElectronTargetsInput,
 } from "../../domain/javascript/electronObservation.js";
 
-/** Own JSON source and the facts admitted by the named Electron output contract. */
 export interface ElectronEvidenceReport {
   readonly source: JsonValue;
   readonly facts: ElectronTargetList | ElectronPageInspection;
@@ -21,7 +21,6 @@ export interface ElectronEvidenceReport {
 
 type ElectronOperation = "list_electron_targets" | "inspect_electron_page";
 
-/** Create Evidence for one Electron observation. */
 export const createElectronEvidence = (
   operation: ElectronOperation,
   input: ListElectronTargetsInput | InspectElectronPageInput,
@@ -29,7 +28,7 @@ export const createElectronEvidence = (
   provider: ProviderIdentity,
 ): Evidence => {
   const result = report.facts;
-  return createEvidence(undefined, provider, {
+  return createEvidence(unknownTarget("not-observed"), provider, {
     predicateType:
       operation === "list_electron_targets"
         ? "rea.electron-target-list"
@@ -56,7 +55,9 @@ export const createElectronEvidence = (
 const parameters = (
   input: ListElectronTargetsInput | InspectElectronPageInput,
 ): EvidenceObservation["parameters"] => ({
-  cdp_endpoint: input.cdp_endpoint,
+  // A browser socket's identifier gates access, so Evidence keeps the
+  // redacted endpoint.
+  cdp_endpoint: input.cdp_endpoint.recorded,
   ...("target_id" in input
     ? {
         target_id: input.target_id,

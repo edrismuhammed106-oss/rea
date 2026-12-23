@@ -3,6 +3,9 @@ import { describe, expect, it } from "vitest";
 import { toolContract, TOOL_CONTRACTS } from "./toolContracts.js";
 import { FRIDA_KEEPALIVE_INTERVAL_DESCRIPTION } from "./fridaToolContracts.js";
 import { isValidFridaRemoteAddress } from "../domain/fridaRemoteAddress.js";
+import { resolve } from "node:path";
+
+const script = resolve("script.js");
 
 const contract = (name: string) => {
   const found = TOOL_CONTRACTS.find((candidate) => candidate.name === name);
@@ -52,7 +55,7 @@ describe("Frida tool contracts", () => {
       load.safeParse({
         session_id: "00000000-0000-4000-8000-000000000001",
         source_kind: "file",
-        path: "script.js",
+        path: script,
       }).success,
     ).toBe(true);
     for (const input of [
@@ -64,7 +67,7 @@ describe("Frida tool contracts", () => {
         session_id: "00000000-0000-4000-8000-000000000001",
         source_kind: "inline",
         source: "",
-        path: "script.js",
+        path: script,
       },
       {
         session_id: "00000000-0000-4000-8000-000000000001",
@@ -86,7 +89,7 @@ describe("Frida tool contracts", () => {
         mode: "spawn",
         program: "app",
         source_kind: "file",
-        path: "script.js",
+        path: script,
       }).success,
     ).toBe(true);
     for (const input of [
@@ -94,7 +97,7 @@ describe("Frida tool contracts", () => {
         mode: "attach",
         pid: 7,
         source_kind: "file",
-        path: "script.js",
+        path: script,
         source: "",
       },
       { mode: "spawn", program: "app", source_kind: "inline" },
@@ -166,6 +169,8 @@ describe("Frida tool contracts", () => {
     expect(isValidFridaRemoteAddress("127.0.0.1:")).toBe(false);
     expect(isValidFridaRemoteAddress("frida-target/path")).toBe(false);
     expect(isValidFridaRemoteAddress("user@frida-target")).toBe(false);
+    for (const value of [" ", "host\n", "host?query", "host#fragment"])
+      expect(isValidFridaRemoteAddress(value), value).toBe(false);
   });
 });
 

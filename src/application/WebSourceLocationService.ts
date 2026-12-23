@@ -4,16 +4,12 @@ import {
 } from "../domain/sourceMapLimits.js";
 import { WEB_SOURCE_LOCATION_PROVIDER } from "../domain/webTraceProviders.js";
 import { closeOwnedWebResources } from "./closeOwnedWebResources.js";
-import { createHash } from "node:crypto";
 import { z } from "zod";
+import type { AnalysisError } from "../domain/analysisErrorBase.js";
 import {
-  primaryAnalysisError,
-  type AnalysisError,
-} from "../domain/analysisErrorBase.js";
-import {
-  AnalysisCancelledError,
   AnalysisInputError,
   AnalysisOutputError,
+  cancelledBy,
 } from "../domain/analysisErrorCore.js";
 import { createEvidence, type Evidence } from "../domain/evidence.js";
 import { err, ok, type Result } from "../domain/result.js";
@@ -29,19 +25,20 @@ import {
   type WebSourceLocationInput,
   type WebSourceMapReport,
 } from "../domain/webSourceLocation.js";
-import type { WebTraceObservation } from "../domain/webTraceObservation.js";
 import { resolveWebSourcePosition } from "../domain/webSourcePosition.js";
-import type { ExecutionOptions } from "./AnalysisProvider.js";
+import type { ExecutionOptions } from "../ports/AnalysisProvider.js";
 import {
   capturedWebManifestIdentity,
+  retainIncompleteWebTraceObservation,
   validateSelectedWebScript,
 } from "./ValidateSelectedWebScript.js";
 import type {
   WebSourceLocationArtifactPort,
   WebSourceMapPort,
-} from "./WebSourceLocationPorts.js";
+} from "../ports/WebSourceLocationPorts.js";
 import { completeProviderEvidence } from "./ProviderOperationExecution.js";
 import { parseAnalysisInput } from "./AnalysisInput.js";
+import { sha256Hex } from "../kernel/sha256Hex.js";
 
 const OPERATION = "trace_web_source_location";
 const artifactsSchema = selectedWebScriptArtifactsSchema.extend({
@@ -61,7 +58,6 @@ const LIMITATIONS = [
 ];
 const codecBudget = (timeoutMs: number, limits: SourceMapLimits): string =>
   `Complete evidence has a ${String(limits.mapBytes)}-byte map, ${String(limits.outputBytes)}-byte reply and a ${String(limits.decodedRecords)}-record shared decoder budget for generated rows, mapping segments, leaf maps, source and name declarations, sourcesContent entries, and indexed sections. Generated rows and mapping segments have separate ${String(limits.decodedRows)} and ${String(limits.decodedSegments)} limits, and indexed maps have a ${String(limits.sectionDepth)}-level section budget. The owned codec has a ${String(timeoutMs)} ms decode_timeout_ms deadline`;
-/** Bun accepts but ignores the codec's V8 heap flags; Windows enforces a commit limit instead. */
 const codecBudgetLimitation = (
   runtime: WebSourceMapReport["runtime"],
   timeoutMs: number,
@@ -75,7 +71,6 @@ const codecBudgetLimitation = (
     : `${budget}; cleanup may extend the deadline. The codec ran on Bun, which does not enforce REA's V8 heap flags; a Windows Job Object limited its committed memory to ${String(runtime.process_memory_limit_bytes)} bytes, which is not a heap or RSS limit.`;
 };
 
-/** Join verified captured bytes with an explicitly selected source-map point. */
 export class WebSourceLocationService {
   constructor(
     readonly artifacts: WebSourceLocationArtifactPort,
@@ -92,7 +87,6 @@ export class WebSourceLocationService {
     );
   }
 
-  /** Shared CLI/MCP workflow preserves raw declarations and every equal-position match. */
   async trace(
     rawInput: unknown,
     options?: ExecutionOptions,
@@ -118,44 +112,36 @@ export class WebSourceLocationService {
     const bound = validateSelectedWebScript(input, data, OPERATION);
     if (!bound.ok) return bound;
     const map = data.sourceMap;
-    const observation: WebTraceObservation = {
-      kind: "web-trace-observation",
-      analysis: "incomplete",
-      manifest: data.manifestFile,
-      source: data.sourceFile,
-    };
-    const incomplete = (error: AnalysisError): Result<never, AnalysisError> => {
+    const pairing = verifyPairing(input, data);
+    if (!pairing.ok)
+      return retainIncompleteWebTraceObservation(pairing.error, data, {});
+    const incomplete = (error: AnalysisError) => {
       const retained = webSourceMapReportSchema.safeParse(
         error.partialObservation,
       );
-      error.partialObservation = {
-        ...observation,
+      return retainIncompleteWebTraceObservation(error, data, {
+        source_map: map.file,
         ...(retained.success
           ? {
               source_map_observation: {
-                association:
-                  observation.source_map !== undefined &&
-                  matchesSelectedReport(input, map.file.sha256, retained.data)
-                    ? ("selected" as const)
-                    : ("independent" as const),
+                association: matchesSelectedReport(
+                  input,
+                  map.file.sha256,
+                  retained.data,
+                )
+                  ? "selected"
+                  : "independent",
                 report: retained.data,
               },
             }
           : {}),
-      };
-      primaryAnalysisError(error).partialObservation = error.partialObservation;
-      return err(error);
+      });
     };
-    const pairing = verifyPairing(input, data);
-    if (!pairing.ok) return incomplete(pairing.error);
-    observation.source_map = map.file;
     const generated = admitGeneratedOffset(input, data.source);
     if (!generated.ok) return incomplete(generated.error);
     const generatedOffset = generated.value;
     if (options?.signal?.aborted)
-      return incomplete(
-        new AnalysisCancelledError(OPERATION, { cause: options.signal.reason }),
-      );
+      return incomplete(cancelledBy(OPERATION, options.signal));
     const traced = await this.decoder.trace(
       {
         text: map.text,
@@ -257,7 +243,6 @@ const admitGeneratedOffset = (
       "Selected generated position is outside the retained script text (one-based lines; zero-based UTF-16 columns).",
     );
   if ("offset" in resolved) return ok(resolved.offset);
-  // Valid coordinates past the retained script are a caller selection fault.
   const { line, column } = input.generated_position;
   return err(
     new AnalysisInputError(OPERATION, undefined, [
@@ -295,7 +280,7 @@ const verifyPairing = (
     map.file.path !== input.source_map.path ||
     map.url !== input.source_map.url ||
     Buffer.byteLength(map.text) !== map.file.bytes ||
-    createHash("sha256").update(map.text).digest("hex") !== map.file.sha256 ||
+    sha256Hex(map.text) !== map.file.sha256 ||
     map.file.bytes > selectedSourceMapLimits(input.source_map_limits).mapBytes
   )
     return invalidOutput(
